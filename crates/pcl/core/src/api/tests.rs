@@ -507,10 +507,12 @@ fn public_openapi_call_commands_opt_out_of_local_auth() {
         example_call(HttpMethod::Get, "/cli/auth/code", &health),
         "pcl api call get /cli/auth/code --allow-unauthenticated"
     );
-    assert_eq!(
-        example_call(HttpMethod::Get, "/cli/auth/status", &health),
-        "pcl api call get /cli/auth/status --allow-unauthenticated"
-    );
+    for method in [HttpMethod::Get, HttpMethod::Post] {
+        assert_eq!(
+            example_call(method, "/cli/auth/status", &health),
+            "pcl auth poll --session-id <session-id> --expires-at <rfc3339> --json"
+        );
+    }
     assert_eq!(
         example_call(HttpMethod::Post, "/projects", &json!({"requestBody": {}})),
         "pcl api call post /projects --body '{}'"

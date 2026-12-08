@@ -1999,9 +1999,9 @@ async fn auth_capability_check(api_url: &url::Url) -> Value {
     let request_id = request_id_from_headers(response.headers());
     let spec = response.into_inner();
     let refresh_supported = openapi_has_operation(&spec, "/auth/refresh", "post");
+    let secure_polling_supported = openapi_has_operation(&spec, "/cli/auth/status", "post");
     let login_supported = openapi_has_operation(&spec, "/cli/auth/code", "get")
-        && (openapi_has_operation(&spec, "/cli/auth/status", "post")
-            || openapi_has_operation(&spec, "/cli/auth/status", "get"))
+        && secure_polling_supported
         && openapi_has_operation(&spec, "/cli/auth/verify", "post");
     let logout_revocation_supported = openapi_has_operation(&spec, "/web/auth/logout", "post")
         || openapi_has_operation(&spec, "/cli/auth/revoke", "post")
@@ -2017,6 +2017,9 @@ async fn auth_capability_check(api_url: &url::Url) -> Value {
         "request_id": request_id,
         "refresh_supported": refresh_supported,
         "login_supported": login_supported,
+        "details": (!secure_polling_supported).then_some(
+            "Device login requires POST /cli/auth/status. Ask the platform operator to upgrade the server."
+        ),
         "logout_revocation_supported": logout_revocation_supported,
         "refresh_endpoint": "/api/v1/auth/refresh",
         "logout_endpoint": "/api/v1/web/auth/logout",
@@ -3148,8 +3151,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doctor_accepts_a_post_only_cli_auth_status_route() {
-        for status_method in ["post", "get"] {
+    async fn doctor_requires_a_post_cli_auth_status_route() {
+        for (status_method, supported) in [("post", true), ("get", false)] {
             let mut server = mockito::Server::new_async().await;
             let _spec = server
                 .mock("GET", "/api/v1/openapi")
@@ -3171,9 +3174,10 @@ mod tests {
             let url = url::Url::parse(&server.url()).unwrap();
             let check = auth_capability_check(&url).await;
             assert_eq!(
-                check["login_supported"], true,
+                check["login_supported"], supported,
                 "{status_method} /cli/auth/status: {check}"
             );
+            assert_eq!(check["status"], if supported { "ok" } else { "warning" });
         }
     }
 }

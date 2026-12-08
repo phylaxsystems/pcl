@@ -2469,25 +2469,20 @@ fn commands_create_a_missing_config_dir_owner_only() {
     }
 }
 
-/// A legacy GET whose error body echoes its request target must not put the
-/// device secret in the error output, human or --json.
 #[test]
-fn auth_poll_error_output_withholds_an_echoed_device_secret() {
+fn auth_poll_reports_when_secure_polling_is_unsupported() {
     for json in [true, false] {
         let temp_dir = tempfile::tempdir().expect("create temp config dir");
         let mut server = mockito::Server::new();
         write_pending_device_login(temp_dir.path(), &server.url());
-        let _post = server
+        let post = server
             .mock("POST", "/api/v1/cli/auth/status")
             .with_status(405)
             .create();
-        let _get = server
+        let get = server
             .mock("GET", "/api/v1/cli/auth/status")
             .match_query(mockito::Matcher::Any)
-            .with_status(400)
-            .with_body(
-                "upstream failure at /api/v1/cli/auth/status?device_secret=test_secret&session_id=550e8400-e29b-41d4-a716-446655440000",
-            )
+            .expect(0)
             .create();
         let url = server.url();
         let mut args = vec![
@@ -2519,6 +2514,16 @@ fn auth_poll_error_output_withholds_an_echoed_device_secret() {
             !rendered.contains("test_secret"),
             "poll error output (json: {json}) leaked the device secret: {rendered}"
         );
+        assert!(rendered.contains("enable POST /cli/auth/status"));
+        if json {
+            let envelope = single_error_envelope(&output);
+            assert_eq!(envelope["error"]["code"], "auth.secure_polling_unsupported");
+            assert_eq!(envelope["error"]["http"]["status"], 405);
+            assert_eq!(envelope["error"]["recoverable"], false);
+        }
+        assert!(temp_dir.path().join(PENDING_DEVICE_LOGIN_FILE).exists());
+        post.assert();
+        get.assert();
     }
 }
 

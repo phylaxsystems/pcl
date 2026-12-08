@@ -1022,6 +1022,9 @@ fn auth_error_envelope(err: &AuthError) -> Value {
                 &["pcl auth login"],
             ))
         }
+        AuthError::SecurePollingUnsupported { status } => {
+            secure_polling_unsupported_envelope(err, *status)
+        }
         AuthError::PlatformMismatch { requested, .. } => {
             with_envelope_metadata(json!({
                 "status": "error",
@@ -1059,6 +1062,17 @@ fn auth_error_envelope(err: &AuthError) -> Value {
             ))
         }
     }
+}
+
+fn secure_polling_unsupported_envelope(err: &AuthError, status: u16) -> Value {
+    let mut envelope = simple_error_value(
+        "auth.secure_polling_unsupported",
+        &err.to_string(),
+        false,
+        &["Ask the platform operator to enable POST /cli/auth/status before starting a new login"],
+    );
+    envelope["error"]["http"] = json!({ "status": status });
+    with_envelope_metadata(envelope)
 }
 
 fn auth_refresh_error_envelope(err: &AuthError) -> Option<Value> {

@@ -637,8 +637,7 @@ impl AuthCommand {
                 expired_auth,
                 cli_args.config_dir.as_deref(),
             ))?;
-            // Every wait failure is terminal (transient errors retry until the
-            // deadline), so the secret is spent either way.
+            // The blocking login owns this pending file for the entire wait.
             let waited = self
                 .wait_for_verification(config, cli_args, &client, &auth_response, true)
                 .await;
@@ -1324,12 +1323,8 @@ impl AuthCommand {
     ) -> Result<CliAuthStatusResponse, AuthError> {
         match post_cli_auth_status(client, session_id, device_secret).await {
             Ok(status) => Ok(status),
-            Err(CliAuthStatusPostError::RouteMissing) => {
-                client
-                    .cli_auth_status(device_secret, session_id)
-                    .await
-                    .map(dapp_api_client::generated::client::ResponseValue::into_inner)
-                    .map_err(AuthError::from)
+            Err(CliAuthStatusPostError::RouteMissing(status)) => {
+                Err(AuthError::SecurePollingUnsupported { status })
             }
             Err(CliAuthStatusPostError::Call(error)) => Err(AuthError::from(*error)),
         }
@@ -3778,7 +3773,7 @@ mod tests {
             );
             let rendered = match &result {
                 Ok(body) => format!("{body:?}"),
-                Err(dapp_api_client::cli_auth::CliAuthStatusPostError::RouteMissing) => {
+                Err(dapp_api_client::cli_auth::CliAuthStatusPostError::RouteMissing(_)) => {
                     "route missing".to_string()
                 }
                 Err(dapp_api_client::cli_auth::CliAuthStatusPostError::Call(error)) => {
@@ -3841,11 +3836,10 @@ mod tests {
         );
     }
 
-    /// Only a missing route may fall back to the GET that puts the secret in
-    /// the URL: 405, or the exact ts-rest unmatched-route 404 body. Any other
-    /// 404 is an error and must not send the secret in a query string.
+    /// The status client makes exactly one POST and distinguishes a missing
+    /// route from errors for individual sessions.
     #[tokio::test]
-    async fn check_auth_status_falls_back_to_get_only_when_the_post_route_is_missing() {
+    async fn check_auth_status_requires_the_post_route() {
         let cases: [(u16, &str, &str, bool); 9] = [
             (
                 405,
@@ -3896,7 +3890,7 @@ mod tests {
                 false,
             ),
         ];
-        for (status, content_type, body, falls_back) in cases.into_iter().chain(extra) {
+        for (status, content_type, body, route_missing) in cases.into_iter().chain(extra) {
             let mut server = Server::new_async().await;
             let post = server
                 .mock("POST", "/api/v1/cli/auth/status")
@@ -3914,10 +3908,7 @@ mod tests {
             let get = server
                 .mock("GET", "/api/v1/cli/auth/status")
                 .match_query(Matcher::Any)
-                .with_status(200)
-                .with_header("content-type", "application/json")
-                .with_body(r#"{"verified":false}"#)
-                .expect(usize::from(falls_back))
+                .expect(0)
                 .create_async()
                 .await;
 
@@ -3934,17 +3925,12 @@ mod tests {
             )
             .await;
 
-            if falls_back {
-                assert!(
-                    result.as_ref().is_ok_and(|status| !status.verified),
-                    "HTTP {status} {body:?} should fall back to GET once, got {result:?}"
-                );
-            } else {
-                assert!(
-                    result.is_err(),
-                    "HTTP {status} {body:?} must be an error, got {result:?}"
-                );
-            }
+            let error = result.expect_err("an unsuccessful POST must fail");
+            assert_eq!(
+                matches!(error, AuthError::SecurePollingUnsupported { status: observed } if observed == status),
+                route_missing,
+                "HTTP {status} {body:?} got {error:?}"
+            );
             post.assert_async().await;
             get.assert_async().await;
         }
@@ -4104,49 +4090,33 @@ mod tests {
                 (418, format!("teapot {form}")),
             ];
             for (status, body) in bodies {
-                for via_get in [false, true] {
-                    let mut server = Server::new_async().await;
-                    let post = server
-                        .mock("POST", "/api/v1/cli/auth/status")
-                        .with_status(if via_get { 405 } else { status.into() })
-                        .with_header("content-type", "application/json")
-                        .with_body(if via_get { String::new() } else { body.clone() })
-                        .create_async()
-                        .await;
-                    let get = server
-                        .mock("GET", "/api/v1/cli/auth/status")
-                        .match_query(Matcher::Any)
-                        .with_status(status.into())
-                        .with_header("content-type", "application/json")
-                        .with_body(&body)
-                        .expect(usize::from(via_get))
-                        .create_async()
-                        .await;
-                    let cmd = AuthCommand::try_parse_from(vec![
-                        "auth",
-                        "--auth-url",
-                        &server.url(),
-                        "login",
-                    ])
-                    .unwrap();
-                    let error = AuthCommand::check_auth_status(
-                        &cmd.api_client(),
-                        secret,
-                        &Uuid::parse_str(session).unwrap(),
-                    )
-                    .await
-                    .expect_err("error response must fail");
-                    for rendered in [error.to_string(), format!("{error:?}")] {
-                        for leaked in &forms {
-                            assert!(
-                                !rendered.contains(leaked.as_str()),
-                                "HTTP {status} (via GET: {via_get}) {body:?} leaked {leaked:?}: {rendered}"
-                            );
-                        }
+                let mut server = Server::new_async().await;
+                let post = server
+                    .mock("POST", "/api/v1/cli/auth/status")
+                    .with_status(status.into())
+                    .with_header("content-type", "application/json")
+                    .with_body(&body)
+                    .create_async()
+                    .await;
+                let cmd =
+                    AuthCommand::try_parse_from(vec!["auth", "--auth-url", &server.url(), "login"])
+                        .unwrap();
+                let error = AuthCommand::check_auth_status(
+                    &cmd.api_client(),
+                    secret,
+                    &Uuid::parse_str(session).unwrap(),
+                )
+                .await
+                .expect_err("error response must fail");
+                for rendered in [error.to_string(), format!("{error:?}")] {
+                    for leaked in &forms {
+                        assert!(
+                            !rendered.contains(leaked.as_str()),
+                            "HTTP {status} {body:?} leaked {leaked:?}: {rendered}"
+                        );
                     }
-                    post.assert_async().await;
-                    get.assert_async().await;
                 }
+                post.assert_async().await;
             }
         }
     }
@@ -4245,21 +4215,12 @@ mod tests {
     async fn auth_status_errors_never_show_a_server_code() {
         let session = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
         let body = r#"{"error":"invalid","code":"ABC123"}"#;
-        // (POST status, GET status): GET only runs after a POST 405. A 200
-        // with an error body is the JSON-decoded invalid-payload path.
-        for (post_status, get_status) in [(400, None), (500, None), (200, None), (405, Some(400))] {
+        // A 200 with an error body exercises the JSON-decoded invalid-payload path.
+        for post_status in [400, 500, 200] {
             let mut server = Server::new_async().await;
             let _post = server
                 .mock("POST", "/api/v1/cli/auth/status")
                 .with_status(post_status)
-                .with_header("content-type", "application/json")
-                .with_body(if get_status.is_some() { "" } else { body })
-                .create_async()
-                .await;
-            let _get = server
-                .mock("GET", "/api/v1/cli/auth/status")
-                .match_query(Matcher::Any)
-                .with_status(get_status.unwrap_or(500))
                 .with_header("content-type", "application/json")
                 .with_body(body)
                 .create_async()
@@ -4273,7 +4234,7 @@ mod tests {
             for rendered in [error.to_string(), format!("{error:?}")] {
                 assert!(
                     !rendered.contains("ABC123"),
-                    "POST {post_status} / GET {get_status:?} showed the secret: {rendered}"
+                    "POST {post_status} showed the secret: {rendered}"
                 );
             }
         }

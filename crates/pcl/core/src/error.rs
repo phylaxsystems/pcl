@@ -501,6 +501,11 @@ pub enum AuthError {
     )]
     StatusRequestFailed(String),
 
+    #[error(
+        "This platform does not support secure device polling (HTTP {status}). Ask the platform operator to enable POST /cli/auth/status, then run `pcl auth login` again on the same platform."
+    )]
+    SecurePollingUnsupported { status: u16 },
+
     /// Error when the auth session is no longer valid
     #[error("Invalid session: {0}. Please run `pcl auth login` again.")]
     InvalidSession(String),
@@ -683,7 +688,6 @@ impl From<GeneratedApiError<DappApiError>> for AuthError {
             GeneratedApiError::CommunicationError(error)
             | GeneratedApiError::InvalidUpgrade(error)
             | GeneratedApiError::ResponseBodyError(error) => {
-                // The legacy GET carries the device secret in its URL.
                 Self::StatusRequestFailed(error.without_url().to_string())
             }
             GeneratedApiError::InvalidRequest(message) | GeneratedApiError::Custom(message) => {
