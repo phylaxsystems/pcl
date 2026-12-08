@@ -9319,9 +9319,11 @@ dependencies = [
  "foundry-config",
  "serde",
  "serde_json",
+ "soldeer-core",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "zip",
 ]
 
 [[package]]
