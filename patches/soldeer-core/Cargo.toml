@@ -13,8 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "soldeer-core"
-version = "0.11.0"
-authors = ["m4rio"]
+version = "0.12.1"
 build = false
 exclude = ["tests/"]
 autolib = false
@@ -33,7 +32,6 @@ keywords = [
 categories = ["development-tools"]
 license = "MIT"
 repository = "https://github.com/mario-eth/soldeer"
-resolver = "2"
 
 [features]
 serde = []
@@ -62,6 +60,7 @@ features = [
     "from",
     "display",
     "from_str",
+    "try_from",
 ]
 
 [dependencies.dunce]
@@ -137,10 +136,8 @@ features = [
     "v4",
 ]
 
-# Patched in-tree so this exact 0.11.0 pin (phoundry) links zip >= 9.4.2.
-# zip-extract is removed; extraction uses ZipArchive::extract_unwrapped_root_dir.
 [dependencies.zip]
-version = "9.4.2"
+version = "9.7.1"
 features = ["deflate"]
 default-features = false
 

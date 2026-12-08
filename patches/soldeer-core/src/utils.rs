@@ -28,13 +28,42 @@ use tokio::process::Command;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct IntegrityChecksum(pub String);
 
+/// Transport protocol policy applied to every `git` invocation.
+///
+/// Submodule URLs are read from a `.gitmodules` file that ships inside a dependency, so they are
+/// not trusted input. Everything not listed here is denied, which rules out `ext::` (arbitrary
+/// command execution) and the unauthenticated `git://` and `http://` transports. This is not a
+/// problem with recent version of git (after CVE-2022-39253) but since we use the system git we
+/// can't be sure it's up to date.
+///
+/// These are passed as command-line `-c` flags, which outrank both the global and the
+/// repository-local config. They do not outrank the `GIT_ALLOW_PROTOCOL` environment variable,
+/// which git treats as an allow-list that wins over any config, so [`run_git_command`] removes it
+/// from the child environment. Git versions that predate `protocol.allow` ignore these keys
+/// altogether and cannot be constrained this way.
+const GIT_PROTOCOL_POLICY: [&str; 5] = [
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.ssh.allow=always",
+    "protocol.file.allow=user",
+    "protocol.ext.allow=never",
+];
+
 /// Get the location where the token file is stored or read from.
 ///
-/// The token file is stored in the home directory of the user, or in the current directory
-/// if the home cannot be found, in a hidden folder called `.soldeer`. The token file is called
-/// `.soldeer_login`.
+/// The token file is stored in the user's home directory in a hidden folder called `.soldeer`.
+/// The token file is called `.soldeer_login`. On Unix, the folder is created with owner-only
+/// permissions.
 ///
 /// The path can be overridden by setting the `SOLDEER_LOGIN_FILE` environment variable.
+///
+/// # Errors
+/// If the home directory cannot be determined, an error is returned. Set the
+/// `SOLDEER_LOGIN_FILE` environment variable to an owner-private location to
+/// work around this.
+///
+/// An error is also returned if the `.soldeer` path exists but is a symlink or
+/// is not a directory.
 pub fn login_file_path() -> Result<PathBuf, std::io::Error> {
     if let Ok(file_path) = env::var("SOLDEER_LOGIN_FILE") &&
         !file_path.is_empty()
@@ -43,12 +72,41 @@ pub fn login_file_path() -> Result<PathBuf, std::io::Error> {
         return Ok(file_path.into());
     }
 
-    // if home dir cannot be found, use the current dir
-    let dir = home::home_dir().unwrap_or(env::current_dir()?);
+    let dir = home::home_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "could not determine home directory, set the SOLDEER_LOGIN_FILE environment variable to choose where the login file is stored",
+        )
+    })?;
     let security_directory = dir.join(".soldeer");
-    if !security_directory.exists() {
-        debug!(dir:?; ".soldeer folder does not exist, creating it");
-        fs::create_dir(&security_directory)?;
+    // we inspect the path itself and never follow it, so that the permissions below cannot be
+    // applied to some other location and the login file cannot be written outside of the home
+    // directory
+    match fs::symlink_metadata(&security_directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the .soldeer folder must not be a symlink",
+            ));
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                "the .soldeer path must be a directory",
+            ));
+        }
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&security_directory, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            debug!(dir:?; ".soldeer folder does not exist, creating it");
+            create_private_dir(&security_directory)?;
+        }
+        Err(e) => return Err(e),
     }
     let login_file = security_directory.join(".soldeer_login");
     debug!(login_file:?; "path to login file");
@@ -174,6 +232,8 @@ pub fn hash_file(path: impl AsRef<Path>) -> Result<IntegrityChecksum, std::io::E
 
 /// Run a `git` command with the given arguments in the given directory.
 ///
+/// The command runs with terminal prompts disabled and with restricted transport protocols.
+///
 /// The function output is parsed as a UTF-8 string and returned.
 pub async fn run_git_command<I, S>(
     args: I,
@@ -184,7 +244,10 @@ where
     S: AsRef<OsStr>,
 {
     let mut git = Command::new("git");
-    git.args(args.clone()).env("GIT_TERMINAL_PROMPT", "0");
+    for policy in GIT_PROTOCOL_POLICY {
+        git.arg("-c").arg(policy);
+    }
+    git.args(args.clone()).env("GIT_TERMINAL_PROMPT", "0").env_remove("GIT_ALLOW_PROTOCOL");
     if let Some(current_dir) = current_dir {
         git.current_dir(
             canonicalize(current_dir)
@@ -292,19 +355,47 @@ pub fn path_matches(dependency: &Dependency, path: impl AsRef<Path>) -> bool {
     };
     let dir_name = dir_name.to_string_lossy();
     let prefix = format!("{}-", sanitize_filename(dependency.name()));
-    if !dir_name.starts_with(&prefix) {
+    let Some(version) = dir_name.strip_prefix(&prefix) else {
         return false;
-    }
-    match (
-        parse_version_req(dependency.version_req()),
-        Version::parse(dir_name.strip_prefix(&prefix).expect("prefix should be present")),
-    ) {
+    };
+    version_matches_req(version, dependency.version_req())
+}
+
+/// Check if a resolved version satisfies a dependency's version requirement.
+///
+/// If either side is not semver compliant, the two strings are compared after sanitization, since
+/// that is the form in which non-semver versions appear in folder names.
+pub fn version_matches_req(version: &str, version_req: &str) -> bool {
+    match (parse_version_req(version_req), Version::parse(version)) {
+        (Some(req), Ok(version)) => req.matches(&version),
         (None, _) | (Some(_), Err(_)) => {
-            // not semver compliant
-            dir_name == format!("{prefix}{}", sanitize_filename(dependency.version_req()))
+            sanitize_filename(version) == sanitize_filename(version_req)
         }
-        (Some(version_req), Ok(version)) => version_req.matches(&version),
     }
+}
+
+/// Checks whether a path is a symlink, propagating any IO error except
+/// [`ErrorKind::NotFound`](std::io::ErrorKind::NotFound), in which case we
+/// declare that path is not a symlink.
+pub fn is_symlink(path: impl AsRef<Path>) -> Result<bool, std::io::Error> {
+    let path = path.as_ref();
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_symlink() => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Create a directory which, on Unix, can only be accessed by its owner.
+fn create_private_dir(path: &Path) -> Result<(), std::io::Error> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 #[cfg(test)]
@@ -312,6 +403,103 @@ mod tests {
     use super::*;
     use std::fs;
     use testdir::testdir;
+
+    /// Run a `git` command in the given directory, ignoring the user's git config.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", dir.join("nonexistent-global-config"))
+            .env("GIT_CONFIG_SYSTEM", dir.join("nonexistent-system-config"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git failed: {args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Create a repository with a single commit and a deterministic identity.
+    fn init_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-b", "main"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "user.name", "Test"]);
+        fs::write(dir.join("file.txt"), "content").unwrap();
+        git(dir, &["add", "file.txt"]);
+        git(dir, &["commit", "-m", "init"]);
+    }
+
+    /// Compute the login file path with `SOLDEER_LOGIN_FILE` unset and the given home directory.
+    fn login_file_path_with_home(home: &Path) -> Result<PathBuf, std::io::Error> {
+        temp_env::with_vars(
+            [
+                ("SOLDEER_LOGIN_FILE", None),
+                ("HOME", Some(home.as_os_str())),
+                ("USERPROFILE", Some(home.as_os_str())),
+            ],
+            login_file_path,
+        )
+    }
+
+    #[test]
+    fn test_login_file_path_in_home() {
+        let home = testdir!();
+        let res = login_file_path_with_home(&home);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), home.join(".soldeer").join(".soldeer_login"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_login_file_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = testdir!();
+        login_file_path_with_home(&home).unwrap();
+        let mode = fs::metadata(home.join(".soldeer")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_login_file_dir_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = testdir!();
+        let security_dir = home.join(".soldeer");
+        fs::create_dir(&security_dir).unwrap();
+        fs::set_permissions(&security_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        login_file_path_with_home(&home).unwrap();
+        let mode = fs::metadata(&security_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_login_file_dir_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = testdir!();
+        let target = home.join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&target, home.join(".soldeer")).unwrap();
+
+        let res = login_file_path_with_home(&home);
+        assert!(res.is_err(), "{res:?}");
+        // the symlink target must be left untouched
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn test_login_file_dir_rejects_non_directory() {
+        let home = testdir!();
+        fs::write(home.join(".soldeer"), "not a directory").unwrap();
+
+        let res = login_file_path_with_home(&home);
+        assert!(res.is_err(), "{res:?}");
+    }
 
     fn create_test_folder(name: Option<&str>) -> PathBuf {
         let dir = testdir!();
@@ -400,5 +588,62 @@ mod tests {
         let hash3 = hash_folder(&folder).unwrap();
         assert_ne!(hash2, hash3);
         assert_ne!(hash1, hash3);
+    }
+
+    #[tokio::test]
+    async fn test_git_denies_ext_protocol() {
+        let dir = testdir!();
+        let dest = dir.join("clone");
+        // `ext::` hands the rest of the URL to the shell, so it must never be reachable
+        let err =
+            run_git_command(&["clone", "ext::sh -c true", dest.to_string_lossy().as_ref()], None)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("transport 'ext' not allowed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_git_denies_ext_protocol_with_env_override() {
+        let dir = testdir!();
+        let dest = dir.join("clone");
+        // `GIT_ALLOW_PROTOCOL` is an allow-list that outranks the `-c` policy, so it must not reach
+        // the git child process
+        let err = temp_env::async_with_vars(
+            [("GIT_ALLOW_PROTOCOL", Some("ext"))],
+            run_git_command(&["clone", "ext::sh -c true", dest.to_string_lossy().as_ref()], None),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("transport 'ext' not allowed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_git_denies_file_protocol_for_submodules() {
+        let dir = testdir!();
+        let source = dir.join("source");
+        init_repo(&source);
+
+        // a submodule URL comes from an archive-supplied `.gitmodules`, so the file transport is
+        // out of reach there even if the user's config loosened `protocol.file.allow`
+        let parent = dir.join("parent");
+        init_repo(&parent);
+        let err = run_git_command(
+            &["submodule", "add", "-f", source.to_string_lossy().as_ref(), "sub"],
+            Some(&parent),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("transport 'file' not allowed"), "{err}");
+
+        // a clone the user asked for directly still works, so local-path git dependencies keep
+        // working
+        let dest = dir.join("clone");
+        let res = run_git_command(
+            &["clone", source.to_string_lossy().as_ref(), dest.to_string_lossy().as_ref()],
+            None,
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert!(dest.join("file.txt").exists());
     }
 }

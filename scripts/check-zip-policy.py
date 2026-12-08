@@ -1,9 +1,8 @@
 """Reject vulnerable zip copies in the lockfile and in every manifest.
 
 Run with `uv run --python 3.12 python scripts/check-zip-policy.py`.
-The floor is 9.4.2. GHSA-9gvv-6cg2-w8vv (path traversal in extraction),
-GHSA-96h7-q4w5-j25w, and GHSA-rjqv-f2vc-frxh affect releases through
-9.4.1. 9.4.2 is the fixed release.
+The floor is 9.7.1, the fixed release for extraction advisories
+GHSA-9657-5g7m-q4pf, GHSA-h3x5-6x3j-3qm9, and GHSA-ph7r-c9v3-278x.
 
 Cargo.lock records one resolution. A caret requirement such as 9.4.1, a
 `[patch]` entry, or `zip = { path = "..." }` can still select an older
@@ -15,7 +14,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-FLOOR = (9, 4, 2)
+FLOOR = (9, 7, 1)
 FLOOR_TEXT = ".".join(map(str, FLOOR))
 _DEP_KEYS = {"dependencies", "dev-dependencies", "build-dependencies"}
 _SKIP_DIRS = {"target", ".git"}

@@ -18,7 +18,7 @@ async fn dependency_zip_preserves_flat_layout_and_strips_single_root()
     writer.write_all(b"contract Safe {}")?;
     writer.finish()?;
 
-    soldeer_core::download::unzip_file(&archive, &output).await?;
+    soldeer_core::download::unzip_file(&archive, &output, true).await?;
 
     assert_eq!(fs::read(output.join("contract.sol"))?, b"contract Safe {}");
     assert!(
@@ -36,7 +36,17 @@ async fn dependency_zip_preserves_flat_layout_and_strips_single_root()
     writer.write_all(b"contract Helper {}")?;
     writer.finish()?;
 
-    soldeer_core::download::unzip_file(&archive, &output).await?;
+    let registry_archive = temp.path().join("registry.zip");
+    let registry_output = temp.path().join("registry-out");
+    fs::copy(&archive, &registry_archive)?;
+    soldeer_core::download::unzip_file(&registry_archive, &registry_output, false).await?;
+    assert_eq!(
+        fs::read(registry_output.join("dependency/src/Helper.sol"))?,
+        b"contract Helper {}"
+    );
+    assert!(!registry_output.join("src").exists());
+
+    soldeer_core::download::unzip_file(&archive, &output, true).await?;
 
     assert_eq!(fs::read(output.join("contract.sol"))?, b"contract Safe {}");
     assert_eq!(
@@ -62,7 +72,7 @@ async fn dependency_zip_keeps_the_path_of_a_single_nested_file()
     writer.write_all(b"contract Only {}")?;
     writer.finish()?;
 
-    soldeer_core::download::unzip_file(&archive, &output).await?;
+    soldeer_core::download::unzip_file(&archive, &output, true).await?;
 
     assert_eq!(fs::read(output.join("src/Only.sol"))?, b"contract Only {}");
     assert!(!output.join("Only.sol").exists());
@@ -87,7 +97,7 @@ async fn dependency_zip_keeps_the_install_path_beside_top_level_os_metadata()
     writer.write_all(b"metadata")?;
     writer.finish()?;
 
-    soldeer_core::download::unzip_file(&archive, &output).await?;
+    soldeer_core::download::unzip_file(&archive, &output, true).await?;
 
     assert_eq!(
         fs::read(output.join("dependency/src/Library.sol"))?,
@@ -102,32 +112,23 @@ async fn dependency_zip_keeps_the_install_path_beside_top_level_os_metadata()
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn dependency_zip_cannot_write_through_an_absolute_symlink()
+async fn dependency_zip_installs_symlink_entries_as_regular_files()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let archive = temp.path().join("dependency.zip");
     let output = temp.path().join("output");
-    let outside = temp.path().join("outside");
-    fs::create_dir(&outside)?;
-    fs::write(outside.join("victim.sol"), b"unchanged")?;
     let mut writer = ZipWriter::new(fs::File::create(&archive)?);
     let options = SimpleFileOptions::default();
     writer.start_file("dependency/contract.sol", options)?;
     writer.write_all(b"contract Safe {}")?;
-    writer.add_symlink("dependency/escape", outside.to_string_lossy(), options)?;
-    writer.start_file("dependency/escape/victim.sol", options)?;
-    writer.write_all(b"overwritten")?;
+    writer.add_symlink("dependency/alias.sol", "contract.sol", options)?;
     writer.finish()?;
 
-    let result = soldeer_core::download::unzip_file(&archive, &output).await;
+    soldeer_core::download::unzip_file(&archive, &output, true).await?;
 
-    assert!(result.is_err(), "unsafe symlink extraction must fail");
-    assert_eq!(fs::read(outside.join("victim.sol"))?, b"unchanged");
-    assert!(
-        archive.exists(),
-        "failed extraction retains the input archive"
-    );
+    let alias = output.join("alias.sol");
+    assert!(fs::symlink_metadata(&alias)?.is_file());
+    assert_eq!(fs::read(alias)?, b"contract.sol");
     Ok(())
 }

@@ -120,6 +120,9 @@ pub enum DownloadError {
     #[error("error extracting dependency: {0}")]
     UnzipError(#[from] zip::result::ZipError),
 
+    #[error("archive entry has an unsafe path: {0}")]
+    InvalidArchivePath(String),
+
     #[error("error during git command {args:?}: {message}")]
     GitError { message: String, args: Vec<String> },
 
@@ -171,6 +174,12 @@ pub enum InstallError {
 
     #[error("error with lockfile: {0}")]
     LockError(#[from] LockError),
+
+    #[error("invalid git submodule path: {0}")]
+    InvalidSubmodulePath(String),
+
+    #[error("dependency paths collide after sanitization: {dependency} and {other} -> {path}")]
+    PathCollision { dependency: String, other: String, path: String },
 }
 
 #[derive(Error, Debug)]
@@ -191,14 +200,42 @@ pub enum LockError {
     #[error("lock entry does not match a valid format")]
     InvalidLockEntry,
 
+    #[error("lockfile entry for {dep} does not match the config: {source} (run `soldeer update`)")]
+    Mismatch { dep: String, source: LockMismatch },
+
     #[error("missing `{field}` field in lock entry for {dep}")]
     MissingField { field: String, dep: String },
 
     #[error("foundry.lock is missing")]
     FoundryLockMissing,
 
-    #[error("error parsing lockfile contents: {0}")]
+    #[error("error parsing foundry.lock JSON contents: {0}")]
     DeserializeError(#[from] serde_json::Error),
+
+    #[error("error parsing soldeer.lock TOML contents: {0}")]
+    TomlDeserializeError(#[from] toml_edit::de::Error),
+}
+
+/// The reason why a lockfile entry does not correspond to the dependency declared in the config.
+#[derive(Error, Debug)]
+#[non_exhaustive]
+pub enum LockMismatch {
+    #[error(
+        "locked entry is a {locked} dependency but the config declares a {required} dependency"
+    )]
+    Type { locked: String, required: String },
+
+    #[error("locked version {locked} does not match the requirement {required}")]
+    Version { locked: String, required: String },
+
+    #[error("locked URL {locked} does not match the configured URL {required}")]
+    Url { locked: String, required: String },
+
+    #[error("locked git remote {locked} does not match the configured remote {required}")]
+    Git { locked: String, required: String },
+
+    #[error("locked commit {locked} does not match the configured rev {required}")]
+    Rev { locked: String, required: String },
 }
 
 #[derive(Error, Debug)]
@@ -215,6 +252,9 @@ pub enum PublishError {
 
     #[error("error while computing the relative path: {0}")]
     RelativePathError(#[from] StripPrefixError),
+
+    #[error("refusing to publish symlink: {0}")]
+    Symlink(PathBuf),
 
     #[error("auth error: {0}")]
     AuthError(#[from] AuthError),
@@ -273,6 +313,11 @@ pub enum RegistryError {
 
     #[error("no matching version found for {dependency} with version requirement {version_req}")]
     NoMatchingVersion { dependency: String, version_req: String },
+
+    #[error(
+        "invalid version requirement {version_req} for {dependency}: multiple requirements must be separated with a comma"
+    )]
+    InvalidVersionReq { dependency: String, version_req: String },
 }
 
 #[derive(Error, Debug)]
@@ -283,6 +328,9 @@ pub enum RemappingsError {
 
     #[error("error while interacting with the config file: {0}")]
     ConfigError(#[from] ConfigError),
+
+    #[error("error while reading the lockfile: {0}")]
+    LockError(#[from] LockError),
 
     #[error("dependency not found: {0}")]
     DependencyNotFound(String),

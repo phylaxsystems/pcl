@@ -115,6 +115,11 @@ pub fn zip_file(
 
     for file_path in files_to_copy {
         let path = file_path.as_path();
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|e| PublishError::IOError { path: path.to_path_buf(), source: e })?;
+        if metadata.file_type().is_symlink() {
+            return Err(PublishError::Symlink(path.to_path_buf()));
+        }
         if !path.is_file() {
             debug!(path:?; "skipping non-file entry");
             continue;
@@ -160,14 +165,19 @@ pub fn zip_file(
 /// - `.git/info/exclude`
 /// - `.soldeerignore`
 ///
-/// The `.git` folders are always skipped.
+/// Git metadata is always skipped, both the `.git` folder of a repository and the `.git` gitlink
+/// file that a checked-out submodule has in its place.
 pub fn filter_ignored_files(root_directory_path: impl AsRef<Path>) -> Vec<PathBuf> {
     let (tx, rx) = mpsc::channel::<PathBuf>();
     let walker = WalkBuilder::new(root_directory_path)
         .add_custom_ignore_filename(".soldeerignore")
         .hidden(false)
         .filter_entry(|entry| {
-            !(entry.path().is_dir() && entry.path().file_name().unwrap_or_default() == ".git")
+            !entry
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
         })
         .build_parallel();
     walker.run(|| {
@@ -178,6 +188,13 @@ pub fn filter_ignored_files(root_directory_path: impl AsRef<Path>) -> Vec<PathBu
                 return WalkState::Continue;
             };
             let path = entry.path();
+            if fs::symlink_metadata(path)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                debug!(path:?; "ignoring symlink entry");
+                return WalkState::Continue;
+            }
             if path.is_dir() {
                 debug!(path:?; "ignoring dir entry");
                 return WalkState::Continue;
@@ -359,6 +376,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_filter_files_skips_git_metadata() {
+        let dir = testdir!();
+        let mut included = vec![dir.join("Contract.sol")];
+        fs::write(included.last().unwrap(), "contract Contract {}").unwrap();
+
+        // the repo's own git folder
+        fs::create_dir(dir.join(".git")).unwrap();
+        fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+
+        // a checked-out submodule has a gitlink file where the repo has a folder
+        fs::create_dir(dir.join("lib")).unwrap();
+        fs::write(dir.join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        included.push(dir.join("lib/Lib.sol"));
+        fs::write(included.last().unwrap(), "contract Lib {}").unwrap();
+
+        // a differently-cased gitlink must be skipped too, on case-sensitive filesystems
+        fs::create_dir(dir.join("lib2")).unwrap();
+        fs::write(dir.join("lib2/.GIT"), "gitdir: ../.git/modules/lib2\n").unwrap();
+        included.push(dir.join("lib2/Lib2.sol"));
+        fs::write(included.last().unwrap(), "contract Lib2 {}").unwrap();
+
+        let res = filter_ignored_files(&dir);
+        assert_eq!(res.len(), included.len(), "{res:?}");
+        for r in res {
+            assert!(included.contains(&r), "{r:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_zip_file() {
         let dir = testdir!().join("test_zip");
@@ -382,9 +428,56 @@ mod tests {
         fs::copy(dir.join("test.zip"), testdir!().join("test.zip")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         fs::create_dir(&dir).unwrap();
-        unzip_file(testdir!().join("test.zip"), &dir).await.unwrap();
+        unzip_file(testdir!().join("test.zip"), &dir, false).await.unwrap();
         for f in files {
             assert!(f.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_zip_file_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = testdir!();
+        let target = dir.join("secret.txt");
+        let link = dir.join("visible.txt");
+        fs::write(&target, "secret").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let res = zip_file(&dir, &[link], "package");
+        assert!(matches!(res, Err(PublishError::Symlink(path)) if path.ends_with("visible.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_filter_ignored_files_skips_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = testdir!();
+        let target = dir.join("secret.txt");
+        let link = dir.join("visible.txt");
+        fs::write(&target, "secret").unwrap();
+        symlink(&target, &link).unwrap();
+
+        assert!(!filter_ignored_files(&dir).contains(&link));
+    }
+
+    #[tokio::test]
+    async fn test_published_root_is_preserved_after_install() {
+        // a package whose files are all contained in a single top-level directory must keep that
+        // directory when installed from the registry (the root must not be stripped)
+        let dir = testdir!();
+        let package = dir.join("package");
+        fs::create_dir_all(package.join("src")).unwrap();
+        let token = package.join("src/Token.sol");
+        fs::write(&token, "contract Token {}\n").unwrap();
+
+        let archive = zip_file(&package, &[token], "package").unwrap();
+        let installed = dir.join("installed");
+        unzip_file(&archive, &installed, false).await.unwrap();
+
+        assert!(installed.join("src/Token.sol").exists());
+        assert!(!installed.join("Token.sol").exists());
     }
 }

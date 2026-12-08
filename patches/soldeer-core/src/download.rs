@@ -8,7 +8,7 @@ use log::{debug, trace, warn};
 use reqwest::{IntoUrl, Url};
 use std::{
     fs,
-    io::Cursor,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     str,
 };
@@ -46,25 +46,29 @@ pub async fn download_file(
 }
 
 /// Unzip a file into a directory and then delete it.
-pub async fn unzip_file(path: impl AsRef<Path>, into: impl AsRef<Path>) -> Result<()> {
+///
+/// If `strip_root` is `true` and two or more archive entries share a single top-level
+/// directory, that directory is stripped during extraction. This is desirable for source archives
+/// which wrap the contents in a root folder (e.g. GitHub-generated zips for custom URL
+/// dependencies), but must not be done for registry packages, where any top-level directory is
+/// part of the published package's layout.
+///
+/// Git repository metadata contained in the archive is never extracted. Symlink entries are written
+/// as regular files holding their target path, and any entry whose path would land outside of
+/// `into` or which names an alternate data stream is rejected.
+pub async fn unzip_file(
+    path: impl AsRef<Path>,
+    into: impl AsRef<Path>,
+    strip_root: bool,
+) -> Result<()> {
     let path = path.as_ref().to_path_buf();
-    let zip_contents = tokio::fs::read(&path)
-        .await
-        .map_err(|e| DownloadError::IOError { path: path.clone(), source: e })?;
-
     tokio::task::spawn_blocking({
+        let path = path.clone();
         let out_dir = into.as_ref().to_path_buf();
-        move || -> Result<()> {
-            let mut archive = ZipArchive::new(Cursor::new(zip_contents))?;
-            if archive.len() < 2 {
-                archive.extract(&out_dir)?;
-            } else {
-                // Count every entry. ZIP's common filter skips top-level OS
-                // metadata, so `dependency/src/Library.sol` beside `.DS_Store`
-                // looks like one root and installs `src/Library.sol`.
-                archive.extract_unwrapped_root_dir(&out_dir, consider_every_archive_entry)?;
-            }
-            Ok(())
+        move || {
+            let file = fs::File::open(&path)
+                .map_err(|e| DownloadError::IOError { path: path.clone(), source: e })?;
+            extract_dependency_archive(file, &out_dir, strip_root)
         }
     })
     .await??;
@@ -98,7 +102,29 @@ pub async fn clone_repo(
     .await?;
     debug!(repo:? = path; "git repo cloned");
     if let Some(identifier) = identifier {
-        run_git_command(&["checkout", &identifier.to_string()], Some(&path)).await?;
+        match identifier {
+            GitIdentifier::Tag(tag) => {
+                run_git_command(&["checkout", &format!("refs/tags/{tag}")], Some(&path)).await?;
+            }
+            GitIdentifier::Branch(branch) => {
+                // a tag with the same name would shadow the branch during a plain checkout, so
+                // the local branch is created explicitly from the remote-tracking ref
+                run_git_command(
+                    &[
+                        "checkout",
+                        "--track",
+                        "-B",
+                        branch,
+                        &format!("refs/remotes/origin/{branch}"),
+                    ],
+                    Some(&path),
+                )
+                .await?;
+            }
+            GitIdentifier::Rev(rev) => {
+                run_git_command(&["checkout", rev], Some(&path)).await?;
+            }
+        }
         debug!(ref:? = identifier, repo:? = path; "checked out ref");
     }
     let commit =
@@ -184,15 +210,6 @@ pub async fn delete_dependency_files(
     Ok(())
 }
 
-/// Count every archive entry when looking for a single root directory.
-///
-/// ZIP's common filter ignores `.DS_Store`, `Thumbs.db`, and `__MACOSX` while
-/// still extracting them. An archive of `dependency/src/Library.sol` plus a
-/// top-level `.DS_Store` then looks like one root and loses `dependency/`.
-fn consider_every_archive_entry(_path: &Path) -> bool {
-    true
-}
-
 /// Check if a path corresponds to the provided dependency.
 ///
 /// The path must exist and be a folder, and the folder name must start with the dependency name
@@ -208,145 +225,89 @@ fn install_path_matches(dependency: &Dependency, path: impl AsRef<Path>) -> bool
     path_matches(dependency, path)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{config::HttpDependency, push::zip_file};
-    use std::fs;
-    use testdir::testdir;
-
-    #[tokio::test]
-    async fn test_download_file() {
-        let path = testdir!().join("my-dependency");
-        fs::create_dir(&path).unwrap();
-        let res = download_file(
-            "https://raw.githubusercontent.com/mario-eth/soldeer/main/README.md",
-            &path,
-            "my-dependency",
-        )
-        .await;
-        assert!(res.is_ok(), "{res:?}");
-        let zip_path = path.join("my-dependency.zip");
-        assert!(zip_path.exists());
+/// Extract a downloaded dependency archive into `dir`, which is created if it does not exist.
+///
+/// Git repository metadata is skipped, we never need the publisher's metadata and it's dangerous
+/// since we then run git commands in that folder. Other dotfiles such as `.gitmodules`,
+/// `.gitignore` and `.gitattributes` are part of the package and are extracted as usual.
+///
+/// Symlink entries are written as regular files holding their target path. Entries whose path would
+/// land outside of `dir` or which name an alternate data stream are rejected, and on unix the file
+/// permissions recorded in the archive are preserved minus the setuid/setgid/sticky and
+/// group/other write bits.
+///
+/// Registry packages keep their published top-level directory.
+fn extract_dependency_archive(
+    source: impl Read + Seek,
+    dir: &Path,
+    strip_root: bool,
+) -> Result<()> {
+    let mut archive = ZipArchive::new(source)?;
+    // Count top-level metadata and keep the paths of single-entry archives.
+    let root = if strip_root && archive.len() >= 2 {
+        archive.root_dir(|_: &Path| true)?
+    } else {
+        None
+    };
+    let mut skipped = 0usize;
+    fs::create_dir_all(dir)
+        .map_err(|e| DownloadError::IOError { path: dir.to_path_buf(), source: e })?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let entry_name = String::from_utf8_lossy(entry.name_raw());
+        let Some(name) = entry.enclosed_name() else {
+            // entry cannot be placed inside the destination safely
+            return Err(DownloadError::InvalidArchivePath(entry_name.into_owned()));
+        };
+        let name = root.as_ref().map_or(name.as_path(), |r| name.strip_prefix(r).unwrap_or(&name));
+        if name.as_os_str().is_empty() {
+            continue; // the stripped top-level directory itself
+        }
+        let mut is_git_metadata = false;
+        for component in name.components() {
+            let Some(component) = component.as_os_str().to_str() else {
+                continue; // a non-unicode name cannot be `.git` and cannot name a stream
+            };
+            if component.contains(':') {
+                // `foo:bar` writes to an alternate data stream of `foo` on windows
+                return Err(DownloadError::InvalidArchivePath(entry_name.into_owned()));
+            }
+            // the win32 path parser strips trailing dots and spaces from each component, so we need
+            // to trim on every platform to have the same integrity checksum
+            is_git_metadata |= component.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git");
+        }
+        if is_git_metadata {
+            trace!(entry = &*entry_name; "skipping git metadata found in archive");
+            skipped += 1;
+            continue;
+        }
+        let out_path = dir.join(name);
+        trace!(entry = &*entry_name, path:? = out_path; "extracting archive entry");
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| DownloadError::IOError { path: out_path.clone(), source: e })?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| DownloadError::IOError { path: parent.to_path_buf(), source: e })?;
+        }
+        let mut out_file = fs::File::create(&out_path)
+            .map_err(|e| DownloadError::IOError { path: out_path.clone(), source: e })?;
+        std::io::copy(&mut entry, &mut out_file)
+            .map_err(|e| DownloadError::IOError { path: out_path.clone(), source: e })?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode().filter(|_| !entry.is_symlink()) {
+            use std::os::unix::fs::PermissionsExt as _;
+            // the recorded mode is cleaned up to remove setuid/setgid/sticky, and also the `group`
+            // + `other` write bits which don't really make a lot of sense for dependencies
+            fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777 & !0o022))
+                .map_err(|e| DownloadError::IOError { path: out_path.clone(), source: e })?;
+        }
     }
-
-    #[tokio::test]
-    async fn test_unzip_file() {
-        let dir = testdir!();
-        // create dummy zip
-        let file_path = dir.join("file.txt");
-        fs::write(&file_path, "foobar").unwrap();
-        let zip_path = dir.join("my-dependency.zip");
-        zip_file(&dir, &[file_path], &zip_path).unwrap();
-
-        let out_dir = dir.join("out");
-        let res = unzip_file(&zip_path, &out_dir).await;
-        assert!(res.is_ok(), "{res:?}");
-        let file_path = out_dir.join("file.txt");
-        assert!(file_path.exists());
-        assert!(!zip_path.exists());
+    if skipped > 0 {
+        warn!(skipped, dir:?; "skipped git metadata entries found in archive");
     }
-
-    #[tokio::test]
-    async fn test_clone_repo() {
-        let dir = testdir!();
-        let res = clone_repo("https://github.com/beeb/test-repo.git", None, &dir).await;
-        assert!(res.is_ok(), "{res:?}");
-        assert_eq!(&res.unwrap(), "d5d72fa135d28b2e8307650b3ea79115183f2406");
-    }
-
-    #[tokio::test]
-    async fn test_clone_repo_rev() {
-        let dir = testdir!();
-        let res = clone_repo(
-            "https://github.com/beeb/test-repo.git",
-            Some(&GitIdentifier::from_rev("d230f5c588c0ed00821a4eb3ef38e300e4a519dc")),
-            &dir,
-        )
-        .await;
-        assert!(res.is_ok(), "{res:?}");
-        assert_eq!(&res.unwrap(), "d230f5c588c0ed00821a4eb3ef38e300e4a519dc");
-    }
-
-    #[tokio::test]
-    async fn test_clone_repo_branch() {
-        let dir = testdir!();
-        let res = clone_repo(
-            "https://github.com/beeb/test-repo.git",
-            Some(&GitIdentifier::from_branch("dev")),
-            &dir,
-        )
-        .await;
-        assert!(res.is_ok(), "{res:?}");
-        assert_eq!(&res.unwrap(), "8d903e557e8f1b6e62bde768aa456d4ddfca72c4");
-    }
-
-    #[tokio::test]
-    async fn test_clone_repo_tag() {
-        let dir = testdir!();
-        let res = clone_repo(
-            "https://github.com/beeb/test-repo.git",
-            Some(&GitIdentifier::from_tag("v0.1.0")),
-            &dir,
-        )
-        .await;
-        assert!(res.is_ok(), "{res:?}");
-        assert_eq!(&res.unwrap(), "78c2f6a1a54db26bab6c3f501854a1564eb3707f");
-    }
-
-    #[test]
-    fn test_install_path_matches() {
-        let dependency: Dependency =
-            HttpDependency::builder().name("lib1").version_req("^1.0.0").build().into();
-        let dir = testdir!();
-        let path = dir.join("lib1-1.1.1");
-        fs::create_dir(&path).unwrap();
-        assert!(install_path_matches(&dependency, &path));
-
-        let path = dir.join("lib1-2.0.0");
-        fs::create_dir(&path).unwrap();
-        assert!(!install_path_matches(&dependency, &path));
-
-        let path = dir.join("lib2-1.0.0");
-        fs::create_dir(&path).unwrap();
-        assert!(!install_path_matches(&dependency, &path));
-    }
-
-    #[test]
-    fn test_install_path_matches_nosemver() {
-        let dependency: Dependency =
-            HttpDependency::builder().name("lib1").version_req("foobar").build().into();
-        let dir = testdir!();
-        let path = dir.join("lib1-foobar");
-        fs::create_dir(&path).unwrap();
-        assert!(install_path_matches(&dependency, &path));
-
-        let path = dir.join("lib1-somethingelse");
-        fs::create_dir(&path).unwrap();
-        assert!(!install_path_matches(&dependency, &path));
-    }
-
-    #[test]
-    fn test_find_install_path_sync() {
-        let dependency: Dependency =
-            HttpDependency::builder().name("lib1").version_req("^1.0.0").build().into();
-        let dir = testdir!();
-        let path = dir.join("lib1-1.1.1");
-        fs::create_dir(&path).unwrap();
-        let res = find_install_path_sync(&dependency, &dir);
-        assert!(res.is_some());
-        assert_eq!(res.unwrap(), path);
-    }
-
-    #[tokio::test]
-    async fn test_find_install_path() {
-        let dependency: Dependency =
-            HttpDependency::builder().name("lib1").version_req("^1.0.0").build().into();
-        let dir = testdir!();
-        let path = dir.join("lib1-1.2.5");
-        fs::create_dir(&path).unwrap();
-        let res = find_install_path(&dependency, &dir).await;
-        assert!(res.is_some());
-        assert_eq!(res.unwrap(), path);
-    }
+    debug!(dir:?; "extracted archive");
+    Ok(())
 }
