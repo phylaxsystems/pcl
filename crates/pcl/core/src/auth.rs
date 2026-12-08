@@ -3962,34 +3962,21 @@ mod tests {
         );
     }
 
-    /// A GET-only server answers the POST with 405, then the fallback GET
-    /// fails in transport. reqwest's error text appends the request URL, which
-    /// carries the secret on that GET; the reported error must not.
     #[tokio::test]
-    async fn fallback_get_transport_error_does_not_report_the_device_secret() {
+    async fn post_status_transport_error_does_not_report_the_device_secret() {
         // Dropped connection (CommunicationError), then a truncated body
         // (ResponseBodyError).
-        for get_answer in [
+        for answer in [
             &b""[..],
             &b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{"[..],
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
-                let mut request_lines = Vec::new();
-                let answers: [&[u8]; 2] = [
-                b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                get_answer,
-            ];
-                for answer in answers {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut buf = [0_u8; 4096];
-                    let read = socket.read(&mut buf).await.unwrap();
-                    let raw = String::from_utf8_lossy(&buf[..read]).to_string();
-                    request_lines.push(raw.lines().next().unwrap_or_default().to_string());
-                    socket.write_all(answer).await.unwrap();
-                }
-                request_lines
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                assert_ne!(socket.read(&mut buf).await.unwrap(), 0);
+                socket.write_all(answer).await.unwrap();
             });
 
             let cmd = AuthCommand::try_parse_from(vec![
@@ -4008,12 +3995,11 @@ mod tests {
             )
             .await;
 
-            let request_lines = server.await.unwrap();
-            assert!(
-                request_lines[1].starts_with("GET ") && request_lines[1].contains("test_secret"),
-                "expected the legacy GET fallback, got {request_lines:?}"
-            );
-            let error = result.expect_err("dropped GET connection must fail");
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("status request reaches server")
+                .unwrap();
+            let error = result.expect_err("interrupted POST response must fail");
             assert!(
                 matches!(error, AuthError::StatusRequestFailed(_)),
                 "got {error:?}"
@@ -4055,8 +4041,7 @@ mod tests {
         ]
     }
 
-    /// Auth status errors never carry the device secret, whatever the server
-    /// echoes back, on the POST or the legacy GET leg.
+    /// Auth status errors never carry the device secret the server echoes back.
     #[tokio::test]
     async fn auth_status_errors_never_echo_the_device_secret() {
         let secret = r#"tok/en+ "x"&y"#;
