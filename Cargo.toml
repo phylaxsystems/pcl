@@ -89,6 +89,14 @@ debug = "line-tables-only"
 
 # Patches required when consuming Phoundry as a git dependency.
 [patch.crates-io]
+# Match Phoundry's exact Soldeer pin while preserving dependency archive layouts.
+# Candle and Tch have no compatible release requiring zip >= 9.7.1.
+# svm-rs is bumped in Cargo.lock instead; 0.5.32 already depends on zip ^9.
+soldeer-core = { path = "patches/soldeer-core" }
+candle-core = { path = "patches/candle-core" }
+tch = { path = "patches/tch" }
+torch-sys = { path = "patches/torch-sys" }
+
 solar-compiler = { git = "https://github.com/paradigmxyz/solar", rev = "a38f69e4f2e2267c549555a980aef6b0b1f249eb" }
 solar-lint = { git = "https://github.com/paradigmxyz/solar", rev = "a38f69e4f2e2267c549555a980aef6b0b1f249eb" }
 

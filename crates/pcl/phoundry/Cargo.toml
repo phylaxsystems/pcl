@@ -30,3 +30,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+soldeer-core = "=0.12.1"
+zip = { version = "9.7.1", default-features = false, features = ["deflate"] }
