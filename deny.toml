@@ -16,4 +16,5 @@ ignore = [
     { id = "RUSTSEC-2026-0387", reason = "Transitive crypto-bigint 0.5.5 through Foundry/Alloy cryptography. The fix is 0.7.6, a major bump those crates have not taken." },
     { id = "RUSTSEC-2026-0441", reason = "Transitive pin-utils 0.1.0 through Foundry wallets -> alloy-signer-ledger -> coins-ledger 0.13 -> nix 0.26.4. Unmaintained, patched = [], so no version bump clears it. Remove when coins-ledger drops that nix." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and the advisory lists no patched release (chronotope/chrono#1768). PCL, the generated dapp client, and Foundry all depend on it. Remove when those callers move to time or jiff." },
+    { id = "RUSTSEC-2026-0620", reason = "Pinned Commonware reaches curve25519-dalek 4.1.3 only through x25519-dalek 2.0.1. Its peer-point multiplication uses unaffected Montgomery arithmetic per RustSec. Recheck when the dependency graph changes and remove when Commonware upgrades x25519-dalek to a release using curve25519-dalek >=5.1.0." },
 ]
