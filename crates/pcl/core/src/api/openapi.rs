@@ -22,6 +22,9 @@ use std::{
     },
 };
 
+const AUTH_POLL_EXAMPLE: &str =
+    "pcl auth poll --session-id <session-id> --expires-at <rfc3339> --json";
+
 #[derive(Debug, Serialize)]
 pub(super) struct OperationSummary {
     pub(super) operation_id: String,
@@ -703,11 +706,11 @@ fn special_workflow_alternatives(method: HttpMethod, path: &str) -> Vec<Value> {
                 "Device-login challenge is exposed as a structured auth command.",
             )
         }
-        (HttpMethod::Get, "/cli/auth/status") => {
+        (HttpMethod::Get | HttpMethod::Post, "/cli/auth/status") => {
             single_special_workflow(
                 "auth",
                 "poll",
-                "pcl auth poll --session-id <session-id> --device-secret <secret> --expires-at <rfc3339> --json",
+                AUTH_POLL_EXAMPLE,
                 "Polling is handled by the auth command returned in data.poll_command.",
             )
         }
@@ -1064,6 +1067,9 @@ fn response_statuses(operation: &Value) -> Vec<Value> {
 }
 
 pub(super) fn example_call(method: HttpMethod, path: &str, operation: &Value) -> String {
+    if path == "/cli/auth/status" && matches!(method, HttpMethod::Get | HttpMethod::Post) {
+        return AUTH_POLL_EXAMPLE.to_string();
+    }
     let path = example_path(path, operation);
     let mut command = format!(
         "pcl api call {} {}",
