@@ -1,6 +1,6 @@
-.PHONY: ci fmt-check clippy full-check release-check test doc diff-check agent-smoke audit regenerate regenerate-pinned regenerate-dev
+.PHONY: ci fmt-check clippy full-check release-check test doc diff-check agent-smoke audit patch-check regenerate regenerate-pinned regenerate-dev
 
-ci: fmt-check clippy full-check release-check test doc agent-smoke diff-check
+ci: fmt-check clippy full-check release-check test doc agent-smoke patch-check diff-check
 
 fmt-check:
 	cargo fmt --all -- --check
@@ -26,6 +26,38 @@ diff-check:
 
 agent-smoke:
 	PCL_AUTH_NO_BROWSER=1 scripts/agent-smoke.sh
+
+# Compile the vendored ZIP patches. candle-core needs no libtorch. tch and
+# torch-sys need libtorch; without it, succeed only after their patched zip 9
+# build scripts compile and fail at libtorch lookup.
+patch-check:
+	cargo check --manifest-path patches/candle-core/Cargo.toml
+	@set -eu; \
+	check_libtorch_crate() { \
+	  crate="$$1"; \
+	  shift; \
+	  log="$$(mktemp)"; \
+	  if cargo check "$$@" >"$$log" 2>&1; then \
+	    cat "$$log"; \
+	    rm -f "$$log"; \
+	    return 0; \
+	  fi; \
+	  if [ -n "$${LIBTORCH:-}" ] || [ "$${LIBTORCH_USE_PYTORCH:-}" = "1" ]; then \
+	    cat "$$log"; \
+	    rm -f "$$log"; \
+	    return 1; \
+	  fi; \
+	  if grep -q "Cannot find a libtorch install" "$$log"; then \
+	    echo "Compiled patched $$crate sources that do not need libtorch; full check needs libtorch."; \
+	    rm -f "$$log"; \
+	    return 0; \
+	  fi; \
+	  cat "$$log"; \
+	  rm -f "$$log"; \
+	  return 1; \
+	}; \
+	check_libtorch_crate torch-sys --manifest-path patches/torch-sys/Cargo.toml; \
+	check_libtorch_crate tch --manifest-path patches/tch/Cargo.toml --config 'patch.crates-io.torch-sys.path="$(CURDIR)/patches/torch-sys"'
 
 audit:
 	cargo deny --all-features check advisories
