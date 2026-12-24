@@ -2,6 +2,8 @@
 .vscode
 .env
 /target
+patches/*/target
+patches/*/Cargo.lock
 
 # DA specifics
 /assertions
