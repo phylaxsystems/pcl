@@ -47,7 +47,10 @@ use pcl_common::args::{
     CliArgs,
     OutputMode,
 };
-use pcl_phoundry::build_and_flatten::BuildAndFlattenArgs;
+use pcl_phoundry::build_and_flatten::{
+    BuildAndFlattenArgs,
+    ReleaseBuilds,
+};
 use serde_json::{
     Value,
     json,
@@ -386,6 +389,7 @@ impl ApplyArgs {
         root: &Path,
     ) -> Result<(ProjectsCreateReleaseBody, Vec<(String, Bytes)>), ApplyError> {
         let mut built_assertions = HashMap::new();
+        let mut release_builds = ReleaseBuilds::default();
         let mut payload_contracts = HashMap::new();
         #[allow(unused_mut)]
         let mut verification_inputs: Vec<(String, Bytes)> = Vec::new();
@@ -403,7 +407,7 @@ impl ApplyArgs {
                         assertion_contract: identity.lookup_key(),
                         contracts: identity.contracts_dir(),
                     }
-                    .run()
+                    .run_for_release(&mut release_builds)
                     .map_err(ApplyError::BuildFailed)?;
                     built_assertions.insert(build_key.clone(), output);
                 }
@@ -609,6 +613,15 @@ fn build_assertion_item(
         )?),
         bytecode: parse_field(&built.bytecode, "bytecode")?,
         flattened_source: parse_field(&built.flattened_source, "flattened source")?,
+        compiler_input: built
+            .compiler_input
+            .as_deref()
+            .map(|input| parse_field(input, "compiler input"))
+            .transpose()?,
+        compiler_source_path: Some(parse_field(
+            &built.compilation_target,
+            "compiler source path",
+        )?),
         compiler_version: parse_field(&built.compiler_version, "compiler version")?,
         contract_name: parse_field(contract_name, "contract name")?,
         evm_version: parse_field(&built.evm_version, "evm version")?,
@@ -710,6 +723,7 @@ mod tests {
         Param,
         StateMutability,
     };
+    use dapp_api_client::generated::client::types::ProjectsPreviewReleaseBodyContractsValueAssertionsItem;
     use pcl_phoundry::build_and_flatten::BuildAndFlatOutput;
 
     fn apply_args_with_url(api_url: Option<&str>) -> ApplyArgs {
@@ -771,10 +785,12 @@ mod tests {
     fn make_built(abi: JsonAbi) -> BuildAndFlatOutput {
         BuildAndFlatOutput {
             compiler_version: "v0.8.28+commit.7893614a".to_string(),
+            compilation_target: "src/A.a.sol".into(),
             flattened_source: "// SPDX\ncontract A {}".to_string(),
             abi,
             bytecode: "0x6080".to_string(),
             evm_version: "paris".to_string(),
+            compiler_input: Some(r#"{"language":"Solidity"}"#.into()),
             ..Default::default()
         }
     }
@@ -810,6 +826,15 @@ mod tests {
             .expect("signature is forwarded");
         assert_eq!(sig.as_str(), "constructor(address)");
         assert_eq!(item.args, assertion.args);
+        let wire = serde_json::to_value(item).expect("item serializes");
+        assert_eq!(wire["compilerInput"], r#"{"language":"Solidity"}"#);
+        assert_eq!(wire["compilerSourcePath"], "src/A.a.sol");
+        let preview: ProjectsPreviewReleaseBodyContractsValueAssertionsItem =
+            serde_json::from_value(wire.clone()).expect("preview accepts the create item");
+        assert_eq!(
+            serde_json::to_value(preview).expect("preview serializes"),
+            wire
+        );
     }
 
     #[test]
