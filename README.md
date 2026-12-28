@@ -41,6 +41,23 @@ For repository development, see [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md
 brew install phylax/pcl/phylax
 ```
 
+Homebrew verifies the archive against the formula's SHA-256 checksum. Releases
+published with the checksum workflow also include a `SHA256SUMS` asset for manual
+downloads; older releases may not have it. Download that file and the archive for
+your platform from the same [release](https://github.com/phylaxsystems/pcl/releases).
+Before extracting or running the binary, verify it from the download directory:
+
+```bash
+# Set this to the exact name of your downloaded archive.
+archive=pcl-VERSION-linux-x86_64.tar.gz
+awk -v archive="$archive" '$2 == archive' SHA256SUMS > selected-checksum.txt
+sha256sum --check --strict selected-checksum.txt
+```
+
+On macOS, use `shasum -a 256 --check --strict selected-checksum.txt` for the last
+command. Continue only if the command succeeds and reports `OK` for your archive.
+The checksum detects changed download bytes; it is not a signed proof of origin.
+
 After installing, authenticate and check the environment:
 
 ```bash
