@@ -170,15 +170,57 @@ jobs:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 
-  release-github:
+  prepare-release:
     needs: [create-tag, build-pcl]
+    if: needs.create-tag.outputs.tag_created == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download PCL artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: pcl-binaries-${{ needs.create-tag.outputs.version }}
+          path: pcl-artifacts/
+
+      - name: Prepare archives and checksum manifest
+        env:
+          VERSION: ${{ needs.create-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir release-artifacts
+          # The reusable build workflow nests archives in platform directories.
+          for platform in macos-arm64 linux-x86_64 linux-arm64; do
+            archive="pcl-${VERSION}-${platform}.tar.gz"
+            mapfile -t matches < <(find pcl-artifacts -type f -name "$archive")
+            if [[ ${#matches[@]} -ne 1 ]]; then
+              echo "::error::Expected exactly one ${archive}, found ${#matches[@]}"
+              exit 1
+            fi
+            cp "${matches[0]}" "release-artifacts/${archive}"
+          done
+          cd release-artifacts
+          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: pcl-release-${{ needs.create-tag.outputs.version }}
+          path: release-artifacts/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  release-github:
+    needs: [create-tag, prepare-release]
     if: needs.create-tag.outputs.tag_created == 'true'
     uses: phylaxsystems/actions/.github/workflows/release-github.yaml@main
     permissions:
       contents: write
     with:
       tag: ${{ needs.create-tag.outputs.version }}
-      artifact_name: pcl-binaries-${{ needs.create-tag.outputs.version }}
+      artifact_name: pcl-release-${{ needs.create-tag.outputs.version }}
       release_name: ${{ needs.create-tag.outputs.version }}
       generate_release_notes: true
       draft: false
@@ -188,33 +230,33 @@ jobs:
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 
   update-homebrew:
-    needs: [create-tag, build-pcl, release-github]
+    needs: [create-tag, prepare-release, release-github]
     if: needs.create-tag.outputs.tag_created == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download PCL artifacts
         uses: actions/download-artifact@v8
         with:
-          name: pcl-binaries-${{ needs.create-tag.outputs.version }}
-          path: pcl-artifacts/
+          name: pcl-release-${{ needs.create-tag.outputs.version }}
+          path: release-artifacts/
 
-      - name: Calculate SHA256 checksums
+      - name: Verify and read SHA256 checksums
         id: checksums
+        working-directory: release-artifacts
         env:
           VERSION: ${{ needs.create-tag.outputs.version }}
         run: |
-          MACOS_ARM64_SHA=$(sha256sum pcl-artifacts/pcl-${VERSION}-macos-arm64.tar.gz | awk '{print $1}')
-          LINUX_X86_64_SHA=$(sha256sum pcl-artifacts/pcl-${VERSION}-linux-x86_64.tar.gz | awk '{print $1}')
-          LINUX_ARM64_SHA=$(sha256sum pcl-artifacts/pcl-${VERSION}-linux-arm64.tar.gz | awk '{print $1}')
-
-          echo "macos_arm64_sha=${MACOS_ARM64_SHA}" >> $GITHUB_OUTPUT
-          echo "linux_x86_64_sha=${LINUX_X86_64_SHA}" >> $GITHUB_OUTPUT
-          echo "linux_arm64_sha=${LINUX_ARM64_SHA}" >> $GITHUB_OUTPUT
-
-          echo "Checksums:"
-          echo "  macOS ARM64: ${MACOS_ARM64_SHA}"
-          echo "  Linux x86_64: ${LINUX_X86_64_SHA}"
-          echo "  Linux ARM64: ${LINUX_ARM64_SHA}"
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS
+          for platform in macos-arm64 linux-x86_64 linux-arm64; do
+            archive="pcl-${VERSION}-${platform}.tar.gz"
+            checksum=$(awk -v archive="$archive" '$2 == archive { print $1 }' SHA256SUMS)
+            if [[ ! "$checksum" =~ ^[a-f0-9]{64}$ ]]; then
+              echo "::error::Missing, duplicate or invalid checksum for ${archive}"
+              exit 1
+            fi
+            echo "${platform//-/_}_sha=${checksum}" >> "$GITHUB_OUTPUT"
+          done
 
       - name: Checkout homebrew-pcl
         uses: actions/checkout@v6
