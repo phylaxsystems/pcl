@@ -569,26 +569,18 @@ fn release_sends_the_original_job_settings() {
     assert!(input.get("basePath").is_none() && input.get("includePaths").is_none());
 }
 
-/// Installed solc 0.8.28 from svm, if any.
+/// solc 0.8.28, installing it through svm when it is not already present.
 #[cfg(feature = "credible")]
-fn installed_solc() -> Option<std::path::PathBuf> {
-    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
-    [
-        home.join(".svm"),
-        home.join("Library/Application Support/svm"),
-        home.join(".local/share/svm"),
-    ]
-    .into_iter()
-    .map(|svm| svm.join("0.8.28/solc-0.8.28"))
-    .find(|solc| solc.is_file())
+fn installed_solc() -> std::path::PathBuf {
+    pcl_phoundry::find_or_install_solc("0.8.28").unwrap_or_else(|err| {
+        panic!("solc 0.8.28 is required for this test: {err}");
+    })
 }
 
 #[cfg(feature = "credible")]
 #[test]
 fn release_runs_a_local_solc_given_relative_to_the_current_directory() {
-    let Some(solc) = installed_solc() else {
-        return;
-    };
+    let solc = installed_solc();
     let project = fixture_project();
     fs::copy(solc, project.path().join("solc")).expect("copy solc");
     let config = project.path().join("foundry.toml");

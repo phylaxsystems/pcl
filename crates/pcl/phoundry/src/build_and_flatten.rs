@@ -2825,10 +2825,8 @@ engine = "none"
 
     #[tokio::test(flavor = "multi_thread")]
     async fn release_replays_a_relative_local_solc() {
-        let Some(installed) = Solc::find_svm_installed_version(&"0.8.28".parse().unwrap()).unwrap()
-        else {
-            return;
-        };
+        let installed = Solc::find_or_install(&"0.8.28".parse().unwrap())
+            .expect("solc 0.8.28 is required for this test");
         let (_temp_dir, root) = setup_test_project();
         fs::copy(&installed.solc, root.join("solc")).unwrap();
         // Foundry resolves a local solc from the current directory, which tests cannot change.

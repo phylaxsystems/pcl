@@ -33,6 +33,7 @@ use pcl_core::{
         ConfigError,
         DeployError,
         PlatformError,
+        ReleaseBodyLargestEntry,
     },
     output::command_for_mode,
     platform::{
@@ -407,6 +408,14 @@ fn apply_error_envelope(err: &ApplyError) -> Value {
             "pcl apply --dry-run",
         );
     }
+    if let ApplyError::ReleaseBodyTooLarge {
+        size,
+        limit,
+        largest,
+    } = err
+    {
+        return release_body_too_large_envelope(err, *size, *limit, largest);
+    }
 
     let (code, message, next_actions): (&str, String, &[&str]) = match err {
         ApplyError::NoAuthToken => {
@@ -483,6 +492,36 @@ fn apply_error_envelope(err: &ApplyError) -> Value {
         }
     };
     simple_error_value(code, &message, true, next_actions)
+}
+
+fn release_body_too_large_envelope(
+    err: &ApplyError,
+    size: usize,
+    limit: usize,
+    largest: &[ReleaseBodyLargestEntry],
+) -> Value {
+    json!({
+        "status": "error",
+        "error": {
+            "code": "apply.release_body_too_large",
+            "message": err.to_string(),
+            "recoverable": false,
+            "size": size,
+            "limit": limit,
+            "largest": largest.iter().map(|entry| {
+                json!({
+                    "contract": entry.contract,
+                    "file": entry.file,
+                    "contract_name": entry.contract_name,
+                    "bytes": entry.bytes,
+                })
+            }).collect::<Vec<_>>(),
+        },
+        "next_actions": [
+            "Reduce assertion compilerInput and flattenedSource, or attach fewer contracts to the same assertion",
+            "pcl apply --dry-run --json",
+        ],
+    })
 }
 
 fn download_error_envelope(err: &DownloadError) -> Value {
@@ -1771,5 +1810,29 @@ mod tests {
             envelope["warnings"][0]["code"],
             "assertion_spec.v2_unsupported"
         );
+    }
+
+    #[test]
+    fn apply_release_body_too_large_is_typed_and_not_recoverable() {
+        let err = ApplyError::ReleaseBodyTooLarge {
+            size: 4_400_001,
+            limit: 4_400_000,
+            largest: vec![ReleaseBodyLargestEntry {
+                contract: "vault".to_string(),
+                file: "src/Large.a.sol".to_string(),
+                contract_name: "Large".to_string(),
+                bytes: 4_399_000,
+            }],
+        };
+
+        let envelope = apply_error_envelope(&err);
+
+        assert_eq!(envelope["status"], "error");
+        assert_eq!(envelope["error"]["code"], "apply.release_body_too_large");
+        assert_eq!(envelope["error"]["recoverable"], false);
+        assert_eq!(envelope["error"]["size"], 4_400_001);
+        assert_eq!(envelope["error"]["limit"], 4_400_000);
+        assert_eq!(envelope["error"]["largest"][0]["file"], "src/Large.a.sol");
+        assert_eq!(envelope["error"]["largest"][0]["bytes"], 4_399_000);
     }
 }
