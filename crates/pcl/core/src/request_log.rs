@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{
     collections::VecDeque,
     env,
+    ffi::OsStr,
     fs::{
         self,
         OpenOptions,
@@ -30,7 +31,7 @@ use std::os::unix::fs::{
 const REQUEST_LOG_ENV: &str = "PCL_REQUEST_LOG";
 const REQUEST_LOG_FILE: &str = "requests.jsonl";
 const REDACTED_SEGMENT: &str = "<redacted>";
-const MIGRATION_TEMP_PREFIX: &str = ".requests.jsonl.migrate-";
+const MIGRATION_TEMP_SUFFIX: &str = ".migrate-";
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -502,9 +503,10 @@ fn request_path_needs_redaction(record: &Value) -> bool {
 
 fn replace_request_log(path: &Path, file: &mut fs::File) -> std::io::Result<()> {
     let parent = request_log_parent(path);
-    remove_stale_migration_files(parent)?;
+    let prefix = migration_temp_prefix(path);
+    remove_stale_migration_files(parent, &prefix)?;
     file.seek(SeekFrom::Start(0))?;
-    let mut rewritten = named_migration_file(parent)?;
+    let mut rewritten = named_migration_file(parent, &prefix)?;
     copy_migrated_lines(file, &mut rewritten)?;
     rewritten.as_file().sync_all()?;
     // `persist` renames over `path`. The old inode stays intact until the
@@ -535,7 +537,16 @@ fn persist_over_log(rewritten: tempfile::NamedTempFile, path: &Path) -> std::io:
     }
 }
 
-fn remove_stale_migration_files(parent: &Path) -> std::io::Result<()> {
+/// Hidden temp files for `path` are named `.{file_name}.migrate-*`, so two
+/// logs in the same directory cannot delete each other's in-progress rewrite.
+fn migration_temp_prefix(path: &Path) -> String {
+    let file_name = path
+        .file_name()
+        .unwrap_or_else(|| OsStr::new(REQUEST_LOG_FILE));
+    format!(".{}{MIGRATION_TEMP_SUFFIX}", file_name.to_string_lossy())
+}
+
+fn remove_stale_migration_files(parent: &Path, prefix: &str) -> std::io::Result<()> {
     let entries = fs::read_dir(parent)?;
     for entry in entries {
         let entry = entry?;
@@ -543,7 +554,7 @@ fn remove_stale_migration_files(parent: &Path) -> std::io::Result<()> {
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if !name.starts_with(MIGRATION_TEMP_PREFIX) {
+        if !name.starts_with(prefix) {
             continue;
         }
         match fs::remove_file(entry.path()) {
@@ -559,9 +570,9 @@ fn remove_stale_migration_files(parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn named_migration_file(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+fn named_migration_file(parent: &Path, prefix: &str) -> std::io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix(MIGRATION_TEMP_PREFIX);
+    builder.prefix(prefix);
     #[cfg(unix)]
     builder.permissions(fs::Permissions::from_mode(0o600));
     builder.tempfile_in(parent)
@@ -1153,7 +1164,7 @@ mod tests {
             fs::write(&path, &body).expect("seed request log");
             let stale = temp_dir
                 .path()
-                .join(format!("{MIGRATION_TEMP_PREFIX}stale"));
+                .join(format!("{}stale", migration_temp_prefix(&path)));
             fs::write(&stale, b"partial").expect("seed stale temp");
 
             FORCE_PERSIST_ERRNO.with(|errno_cell| errno_cell.set(errno));
@@ -1169,7 +1180,7 @@ mod tests {
                 "stale migration temp survived a failed replace"
             );
             assert!(
-                migration_temp_names(temp_dir.path()).is_empty(),
+                migration_temp_names(temp_dir.path(), &path).is_empty(),
                 "failed replace left a migration temp file"
             );
         }
@@ -1179,11 +1190,11 @@ mod tests {
         let body = "{\"path\":\"/health\"}\n";
         fs::write(&path, body).expect("seed destination");
         let shm = Path::new("/dev/shm");
-        if fs::metadata(shm).expect("shm metadata").dev()
-            != fs::metadata(temp_dir.path()).expect("dir metadata").dev()
-        {
+        let dir_dev = fs::metadata(temp_dir.path()).expect("dir metadata").dev();
+        if fs::metadata(shm).is_ok_and(|shm_meta| shm_meta.dev() != dir_dev) {
+            let prefix = migration_temp_prefix(&path);
             let mut builder = tempfile::Builder::new();
-            builder.prefix(MIGRATION_TEMP_PREFIX);
+            builder.prefix(&prefix);
             let rewritten = builder
                 .tempfile_in(shm)
                 .expect("temp on another filesystem");
@@ -1214,7 +1225,12 @@ mod tests {
         let body = format!("{}\n", json!({"path": route, "request_id": "legacy"}));
         fs::write(&path, &body).expect("seed request log");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("widen log");
-        disown_log(&path);
+        if !disown_log(&path) {
+            eprintln!(
+                "skipping migration_skips_a_log_owned_by_another_user: cannot chown the log to another user"
+            );
+            return;
+        }
 
         let owner = fs::metadata(&path).expect("metadata").uid();
         // SAFETY: `geteuid` reads the process credential and has no preconditions.
@@ -1228,7 +1244,7 @@ mod tests {
         assert_eq!(metadata.uid(), owner);
         assert_eq!(metadata.permissions().mode() & 0o777, 0o666);
         assert!(
-            migration_temp_names(temp_dir.path()).is_empty(),
+            migration_temp_names(temp_dir.path(), &path).is_empty(),
             "skipped migration created a temp file"
         );
     }
@@ -1245,7 +1261,7 @@ mod tests {
         .expect("seed request log");
         let stale = temp_dir
             .path()
-            .join(format!("{MIGRATION_TEMP_PREFIX}interrupted"));
+            .join(format!("{}interrupted", migration_temp_prefix(&path)));
         fs::write(&stale, b"redacted partial").expect("seed stale temp");
         let unrelated = temp_dir.path().join(".tmpkeep");
         fs::write(&unrelated, b"keep").expect("seed unrelated file");
@@ -1258,17 +1274,63 @@ mod tests {
         assert!(!migrated.contains(INVITATION_TOKEN));
         assert!(migrated.contains("/invitations/<redacted>/preview"));
         assert!(
-            migration_temp_names(temp_dir.path()).is_empty(),
+            migration_temp_names(temp_dir.path(), &path).is_empty(),
             "migration left its temp file behind"
         );
     }
 
-    fn migration_temp_names(parent: &Path) -> Vec<String> {
+    #[test]
+    fn migrating_one_log_leaves_another_logs_temp_file() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let first = temp_dir.path().join("a.jsonl");
+        let second = temp_dir.path().join("b.jsonl");
+        let route = format!("/invitations/{INVITATION_TOKEN}/preview");
+        let body = format!("{}\n", json!({"path": route, "request_id": "legacy"}));
+        fs::write(&first, &body).expect("seed a.jsonl");
+        fs::write(&second, &body).expect("seed b.jsonl");
+        let first_stale = temp_dir
+            .path()
+            .join(format!("{}interrupted", migration_temp_prefix(&first)));
+        let second_in_progress = temp_dir
+            .path()
+            .join(format!("{}in-progress", migration_temp_prefix(&second)));
+        fs::write(&first_stale, b"stale a").expect("seed a stale temp");
+        fs::write(&second_in_progress, b"partial b").expect("seed b in-progress temp");
+
+        let records = read_request_records_at(&first, 10).expect("migrate a.jsonl");
+        assert_eq!(records[0]["path"], "/invitations/<redacted>/preview");
+        assert!(
+            !first_stale.exists(),
+            "a's stale temp survived a's migration"
+        );
+        assert!(
+            second_in_progress.exists(),
+            "migrating a.jsonl deleted b.jsonl's in-progress temp file"
+        );
+        assert_eq!(
+            fs::read(&second_in_progress).expect("b temp bytes"),
+            b"partial b"
+        );
+        let migrated_first = fs::read_to_string(&first).expect("read migrated a.jsonl");
+        assert!(!migrated_first.contains(INVITATION_TOKEN));
+
+        let records = read_request_records_at(&second, 10).expect("migrate b.jsonl");
+        assert_eq!(records[0]["path"], "/invitations/<redacted>/preview");
+        assert!(
+            !second_in_progress.exists(),
+            "b's stale temp survived b's migration"
+        );
+        let migrated_second = fs::read_to_string(&second).expect("read migrated b.jsonl");
+        assert!(!migrated_second.contains(INVITATION_TOKEN));
+    }
+
+    fn migration_temp_names(parent: &Path, log: &Path) -> Vec<String> {
+        let prefix = migration_temp_prefix(log);
         fs::read_dir(parent)
             .expect("read log dir")
             .filter_map(Result::ok)
             .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.starts_with(MIGRATION_TEMP_PREFIX))
+            .filter(|name| name.starts_with(&prefix))
             .collect()
     }
 
@@ -1281,22 +1343,29 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn disown_log(path: &Path) {
+    fn disown_log(path: &Path) -> bool {
         // SAFETY: `geteuid` reads the process credential and has no preconditions.
         let as_root = unsafe { libc::geteuid() } == 0;
-        let mut command = if as_root {
-            std::process::Command::new("chown")
-        } else {
-            let mut command = std::process::Command::new("sudo");
-            command.args(["-n", "chown"]);
-            command
-        };
-        let status = command
-            .args(["nobody:nogroup", "--"])
-            .arg(path)
-            .status()
-            .expect("chown log to nobody");
-        assert!(status.success(), "could not chown the log to nobody");
+        // `--` must precede the owner: BSD `chown` treats a later `--` as a path.
+        // `nobody` exists on Linux and macOS; `nogroup` does not.
+        for owner in ["nobody:nogroup", "nobody"] {
+            let mut command = if as_root {
+                std::process::Command::new("chown")
+            } else {
+                let mut command = std::process::Command::new("sudo");
+                command.args(["-n", "chown"]);
+                command
+            };
+            let succeeded = command
+                .args(["--", owner])
+                .arg(path)
+                .status()
+                .is_ok_and(|status| status.success());
+            if succeeded {
+                return true;
+            }
+        }
+        false
     }
 
     #[test]
