@@ -89,6 +89,10 @@ Removal and manager-transfer broadcasts sign only on the Ethereum and Linea main
 platforms, against their active StateOracle, with calldata pcl can rebuild exactly.
 Otherwise they stop with `broadcast.calldata_refused` before signing; fetch the calldata
 without `--broadcast`, sign it with an external wallet, and confirm with the landed hash.
+Deploy broadcasts use the same code when the signed operation list cannot be shown; fetch
+`pcl releases calldata deploy` without `--broadcast`, sign `{to: stateOracleAddress, data:
+StateOracle.batch(calldata)}` externally, and confirm with `pcl releases deploy` and the
+landed hash.
 
 For platform work, prefer the natural workflow commands:
 

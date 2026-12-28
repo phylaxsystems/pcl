@@ -355,22 +355,25 @@ fn transfer_prompt(new_manager: &str, verified_contracts: usize) -> String {
 /// [`release_deploy_confirmation`], which formats the summary only when that
 /// text will be shown.
 fn ensure_deploy_operations_match(
+    project: &str,
+    release_id: &str,
     calldata: &ReleaseDeployCalldataResponse,
     diff: &ReleaseDiff,
 ) -> Result<(), ApiCommandError> {
-    review_deploy_operations(calldata, diff, None)
+    review_deploy_operations(project, release_id, calldata, diff, None)
 }
 
 /// The human summary of what the signed calldata does. Refuses unless each
 /// entry matches its listed operation and a reviewed assertion, and includes
 /// that assertion's constructor arguments and old/new ids.
 fn release_deploy_confirmation(
+    project: &str,
     release_id: &str,
     calldata: &ReleaseDeployCalldataResponse,
     diff: &ReleaseDiff,
 ) -> Result<String, ApiCommandError> {
     let mut lines = Vec::new();
-    review_deploy_operations(calldata, diff, Some(&mut lines))?;
+    review_deploy_operations(project, release_id, calldata, diff, Some(&mut lines))?;
     Ok(format!(
         "StateOracle.batch with {} operation(s) for release {release_id}\n{}",
         lines.len(),
@@ -379,28 +382,34 @@ fn release_deploy_confirmation(
 }
 
 fn review_deploy_operations(
+    project: &str,
+    release_id: &str,
     calldata: &ReleaseDeployCalldataResponse,
     diff: &ReleaseDiff,
     mut lines: Option<&mut Vec<String>>,
 ) -> Result<(), ApiCommandError> {
     if calldata.operations.is_empty() || calldata.operations.len() != calldata.calldata.len() {
         return Err(unshowable_operations(
+            project,
+            release_id,
             "the operation list does not cover every calldata entry",
         ));
     }
 
     let reviewed = index_reviewed_release(diff);
     for (operation, data) in calldata.operations.iter().zip(&calldata.calldata) {
-        let call = decode_deploy_call(data)?;
+        let call = decode_deploy_call(project, release_id, data)?;
         if deploy_operation(&call) != *operation {
             return Err(unshowable_operations(
+                project,
+                release_id,
                 "an operation does not match its calldata",
             ));
         }
         if let Some(reason) = unexpected_signed_payload(&call) {
-            return Err(unshowable_operations(reason));
+            return Err(unshowable_operations(project, release_id, reason));
         }
-        let identity = bind_reviewed_operation(&reviewed, &call)?;
+        let identity = bind_reviewed_operation(project, release_id, &reviewed, &call)?;
         if let Some(lines) = lines.as_mut() {
             let mut line = deploy_operation_line(&call);
             if let Some(identity) = identity {
@@ -579,6 +588,8 @@ fn unexpected_signed_payload(call: &DeployCalls::DeployCallsCalls) -> Option<&'s
 }
 
 fn bind_reviewed_operation<'a>(
+    project: &str,
+    release_id: &str,
     reviewed: &ReviewedRelease<'a>,
     call: &DeployCalls::DeployCallsCalls,
 ) -> Result<Option<ReviewedAssertion<'a>>, ApiCommandError> {
@@ -592,12 +603,16 @@ fn bind_reviewed_operation<'a>(
                 Ok(None)
             } else {
                 Err(unshowable_operations(
+                    project,
+                    release_id,
                     "a registration is not in the reviewed release",
                 ))
             }
         }
         Call::removeAssertion(call) => {
             Ok(Some(one_reviewed_assertion(
+                project,
+                release_id,
                 &reviewed.removes,
                 call.contractAddress,
                 call.assertionId,
@@ -605,6 +620,8 @@ fn bind_reviewed_operation<'a>(
         }
         Call::addAssertion_0(call) => {
             Ok(Some(one_reviewed_assertion(
+                project,
+                release_id,
                 &reviewed.adds,
                 call.contractAddress,
                 call.assertionId,
@@ -612,6 +629,8 @@ fn bind_reviewed_operation<'a>(
         }
         Call::addAssertion_1(call) => {
             Ok(Some(one_reviewed_assertion(
+                project,
+                release_id,
                 &reviewed.adds,
                 call.contractAddress,
                 call.assertionId,
@@ -621,6 +640,8 @@ fn bind_reviewed_operation<'a>(
 }
 
 fn one_reviewed_assertion<'a>(
+    project: &str,
+    release_id: &str,
     index: &HashMap<(String, String), Vec<ReviewedAssertion<'a>>>,
     adopter: Address,
     assertion_id: B256,
@@ -630,11 +651,15 @@ fn one_reviewed_assertion<'a>(
         Some([identity]) => Ok(*identity),
         Some([_, _, ..]) => {
             Err(unshowable_operations(
+                project,
+                release_id,
                 "an operation matches more than one reviewed assertion",
             ))
         }
         _ => {
             Err(unshowable_operations(
+                project,
+                release_id,
                 "an operation is not in the reviewed release",
             ))
         }
@@ -661,14 +686,22 @@ fn append_reviewed_identity(line: &mut String, identity: &ReviewedAssertion<'_>)
     }
 }
 
-fn decode_deploy_call(data: &[u8]) -> Result<DeployCalls::DeployCallsCalls, ApiCommandError> {
+fn decode_deploy_call(
+    project: &str,
+    release_id: &str,
+    data: &[u8],
+) -> Result<DeployCalls::DeployCallsCalls, ApiCommandError> {
     use DeployCalls::DeployCallsCalls as Call;
     // Require canonical encoding with no trailing or otherwise unparsed bytes.
     Call::abi_decode_validate(data)
         .ok()
         .filter(|call| call.abi_encode() == data)
         .ok_or_else(|| {
-            unshowable_operations("a calldata entry is not a known StateOracle deploy call")
+            unshowable_operations(
+                project,
+                release_id,
+                "a calldata entry is not a known StateOracle deploy call",
+            )
         })
 }
 
@@ -732,13 +765,21 @@ fn deploy_operation_line(call: &DeployCalls::DeployCallsCalls) -> String {
     }
 }
 
-fn unshowable_operations(reason: &str) -> ApiCommandError {
-    ApiCommandError::UnexpectedResponse {
-        endpoint: "deploy-calldata",
-        reason: format!(
-            "refusing to broadcast because the operation list cannot be shown: {reason}"
-        ),
-    }
+fn unshowable_operations(project: &str, release_id: &str, reason: &str) -> ApiCommandError {
+    refusal(
+        "release deploy",
+        vec![
+            format!(
+                "pcl releases calldata deploy {project} {release_id} --signer-address <signer-address> --json"
+            ),
+            "Review the calldata, then sign {to: stateOracleAddress, data: StateOracle.batch(calldata)} with an external wallet".to_string(),
+            format!(
+                "After it lands, confirm it: pcl releases deploy {project} {release_id} --field mode=transaction --field txHash=<tx-hash> --json"
+            ),
+        ],
+    )(format!(
+        "the operation list cannot be shown: {reason}"
+    ))
 }
 
 /// Interactive guard before spending gas. Machine mode treats `--broadcast`
@@ -1142,7 +1183,7 @@ impl ApiArgs {
         let diff = reviewed_release_diff(&release_result.body)?;
 
         if cli_args.human_output() {
-            let confirmation = release_deploy_confirmation(release_id, &calldata, &diff)?;
+            let confirmation = release_deploy_confirmation(project, release_id, &calldata, &diff)?;
             if args.broadcast.yes {
                 eprintln!("{confirmation}");
             }
@@ -1155,7 +1196,7 @@ impl ApiArgs {
                 &confirmation,
             )?;
         } else {
-            ensure_deploy_operations_match(&calldata, &diff)?;
+            ensure_deploy_operations_match(project, release_id, &calldata, &diff)?;
         }
 
         progress(cli_args, "Broadcasting StateOracle.batch transaction");
@@ -2071,7 +2112,8 @@ mod tests {
         assert!(!parsed.is_noop);
         assert_eq!(parsed.operations.len(), 2);
         assert!(parsed.message.is_none());
-        ensure_deploy_operations_match(&parsed, &fixture_reviewed_diff()).unwrap();
+        ensure_deploy_operations_match(DEPLOY_PROJECT, "rel-1", &parsed, &fixture_reviewed_diff())
+            .unwrap();
     }
 
     #[test]
@@ -2663,6 +2705,7 @@ mod tests {
     const REMOVE: &str = "0x81347190000000000000000000000000abcdef0123456789abcdef0123456789abcdef012222222222222222222222222222222222222222222222222222222222222222";
     const ADD_0_2_0: &str = "0x1c85212d000000000000000000000000abcdef0123456789abcdef0123456789abcdef011111111111111111111111111111111111111111111111111111111111111111000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000026080000000000000000000000000000000000000000000000000000000000000";
     const ADD_0_4_0: &str = "0x4c5cad2f000000000000000000000000abcdef0123456789abcdef0123456789abcdef011111111111111111111111111111111111111111111111111111111111111111000000000000000000000000040404040404040404040404040404040404040400000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000026080000000000000000000000000000000000000000000000000000000000000";
+    const DEPLOY_PROJECT: &str = "11111111-1111-4111-8111-111111111111";
 
     fn deploy_confirmation(
         operations: &Value,
@@ -2670,8 +2713,8 @@ mod tests {
         diff: &crate::diff::ReleaseDiff,
     ) -> Result<String, ApiCommandError> {
         let response = parsed_deploy(operations, calldata)?;
-        ensure_deploy_operations_match(&response, diff)?;
-        release_deploy_confirmation("rel-1", &response, diff)
+        ensure_deploy_operations_match(DEPLOY_PROJECT, "rel-1", &response, diff)?;
+        release_deploy_confirmation(DEPLOY_PROJECT, "rel-1", &response, diff)
     }
 
     fn reviewed_diff(assertions: Value) -> crate::diff::ReleaseDiff {
@@ -2879,12 +2922,40 @@ mod tests {
 
     fn assert_unshowable(result: &Result<String, ApiCommandError>, reason: &str) {
         match result {
-            Err(ApiCommandError::UnexpectedResponse {
-                endpoint: "deploy-calldata",
-                reason: actual,
-            }) => assert!(actual.contains(reason), "{actual}"),
+            Err(err) => assert_deploy_refused(err, reason),
             other => panic!("{reason}: {other:?}"),
         }
+    }
+
+    fn assert_deploy_refused(err: &ApiCommandError, reason: &str) {
+        assert_eq!(err.code(), "broadcast.calldata_refused", "{err:?}");
+        assert!(!err.recoverable(), "{err:?}");
+        assert!(err.to_string().contains(reason), "{err}");
+        let actions = err.next_actions();
+        assert!(
+            actions.iter().any(|action| {
+                action.contains(&format!(
+                    "pcl releases calldata deploy {DEPLOY_PROJECT} rel-1"
+                ))
+            }),
+            "{actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| action.contains("StateOracle.batch(calldata)")),
+            "{actions:?}"
+        );
+        assert!(
+            actions.iter().any(|action| action.contains(&format!(
+                "pcl releases deploy {DEPLOY_PROJECT} rel-1 --field mode=transaction --field txHash=<tx-hash>"
+            ))),
+            "{actions:?}"
+        );
+        assert!(
+            actions.iter().all(|action| !action.contains("api inspect")),
+            "{actions:?}"
+        );
     }
 
     #[test]
@@ -2989,12 +3060,13 @@ mod tests {
                         other => panic!("unexpected decoded case {other}"),
                     };
                     assert_unshowable_reason(
-                        &ensure_deploy_operations_match(&response, &diff),
+                        &ensure_deploy_operations_match(DEPLOY_PROJECT, "rel-1", &response, &diff),
                         name,
                         expected,
                     );
                     assert_unshowable_reason(
-                        &release_deploy_confirmation("rel-1", &response, &diff).map(|_summary| ()),
+                        &release_deploy_confirmation(DEPLOY_PROJECT, "rel-1", &response, &diff)
+                            .map(|_summary| ()),
                         name,
                         expected,
                     );
@@ -3068,14 +3140,8 @@ mod tests {
 
     fn assert_unshowable_reason(result: &Result<(), ApiCommandError>, name: &str, reason: &str) {
         match result {
-            Err(ApiCommandError::UnexpectedResponse {
-                endpoint: "deploy-calldata",
-                reason: actual,
-            }) => {
-                assert!(
-                    actual.contains(reason),
-                    "{name}: expected {reason:?} in {actual}"
-                );
+            Err(err) => {
+                assert_deploy_refused(err, reason);
             }
             other => panic!("{name}: {other:?}"),
         }
@@ -3234,7 +3300,8 @@ mod tests {
         let parsed: ReleaseDeployCalldataResponse =
             parse_response("deploy-calldata", &deploy).unwrap();
         assert_eq!(parsed.required_confirmations, Some(6));
-        ensure_deploy_operations_match(&parsed, &fixture_reviewed_diff()).unwrap();
+        ensure_deploy_operations_match(DEPLOY_PROJECT, "rel-1", &parsed, &fixture_reviewed_diff())
+            .unwrap();
 
         // Snake-case payloads accept both casings; absence stays None so the
         // fallback table applies.
@@ -4110,7 +4177,8 @@ mod tests {
             &[REMOVE],
         )
         .unwrap();
-        let text = release_deploy_confirmation("rel-1", &response, &parsed).unwrap();
+        let text =
+            release_deploy_confirmation(DEPLOY_PROJECT, "rel-1", &response, &parsed).unwrap();
         assert!(
             text.contains(&format!("    previous: {REMOVED_ID}\n")),
             "{text}"

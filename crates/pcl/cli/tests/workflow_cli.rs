@@ -887,7 +887,32 @@ fn release_deploy_broadcast_refuses_an_unshowable_batch_before_any_send() {
     assert!(!output.status.success());
     let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).expect("json error");
     assert_eq!(
-        envelope["error"]["code"], "api.unexpected_response",
+        envelope["error"]["code"], "broadcast.calldata_refused",
+        "{envelope}"
+    );
+    assert_eq!(envelope["error"]["recoverable"], false, "{envelope}");
+    let next_actions = envelope["next_actions"]
+        .as_array()
+        .expect("next_actions")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(
+        next_actions.iter().any(|action| {
+            action.contains(&format!("pcl releases calldata deploy {project} release-1"))
+        }),
+        "{envelope}"
+    );
+    assert!(
+        next_actions
+            .iter()
+            .any(|action| action.contains("StateOracle.batch(calldata)")),
+        "{envelope}"
+    );
+    assert!(
+        next_actions.iter().any(|action| action.contains(&format!(
+            "pcl releases deploy {project} release-1 --field mode=transaction --field txHash=<tx-hash>"
+        ))),
         "{envelope}"
     );
     calldata.assert();
