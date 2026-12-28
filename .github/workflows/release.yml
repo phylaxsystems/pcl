@@ -173,6 +173,8 @@ jobs:
   prepare-release:
     needs: [create-tag, build-pcl]
     if: needs.create-tag.outputs.tag_created == 'true'
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - name: Download PCL artifacts
@@ -206,6 +208,7 @@ jobs:
         with:
           name: pcl-release-${{ needs.create-tag.outputs.version }}
           path: release-artifacts/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 

@@ -89,8 +89,16 @@ class ReleaseChecksums(unittest.TestCase):
             for step in WORKFLOW["jobs"]["update-homebrew"]["steps"]
             if step["name"] == "Update formula"
         )
+        env_values = {
+            "${{ needs.create-tag.outputs.version }}": VERSION,
+            **{
+                f"${{{{ steps.checksums.outputs.{key} }}}}": value
+                for key, value in outputs.items()
+            },
+        }
         result = self.run_step(
-            step, extra_env={key.upper(): value for key, value in outputs.items()}
+            step,
+            extra_env={key: env_values[value] for key, value in step["env"].items()},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         formula = (self.root / "homebrew-pcl" / "Formula" / "phylax.rb").read_text()
@@ -101,6 +109,18 @@ class ReleaseChecksums(unittest.TestCase):
         )
         self.assertIn(f'version "{VERSION}"', formula)
         self.assertNotIn("PLACEHOLDER", formula)
+
+    def test_release_publishes_prepared_artifact(self):
+        jobs = WORKFLOW["jobs"]
+        upload = next(
+            step
+            for step in jobs["prepare-release"]["steps"]
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        )
+        self.assertEqual(
+            jobs["release-github"]["with"]["artifact_name"], upload["with"]["name"]
+        )
+        self.assertIn("prepare-release", jobs["release-github"]["needs"])
 
     def test_missing_archive_is_rejected(self):
         next((self.root / "pcl-artifacts").rglob("*linux-arm64.tar.gz")).unlink()
