@@ -172,22 +172,29 @@ fn collect_invitation_secrets(secrets: &mut Vec<String>, path: &str) {
 fn redact_secrets_in_value(value: &mut Value, secrets: &[String]) {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
-        Value::String(text) => {
-            for secret in secrets {
-                if text.contains(secret) {
-                    *text = text.replace(secret, REDACTED_SEGMENT);
-                }
-            }
-        }
+        Value::String(text) => redact_secrets_in_text(text, secrets),
         Value::Array(items) => {
             for item in items {
                 redact_secrets_in_value(item, secrets);
             }
         }
         Value::Object(map) => {
-            for item in map.values_mut() {
-                redact_secrets_in_value(item, secrets);
+            // Keys are printed verbatim too, for example a validation error
+            // keyed by the request path. Two keys that redact to the same
+            // text keep the first value.
+            for (mut key, mut item) in std::mem::take(map) {
+                redact_secrets_in_text(&mut key, secrets);
+                redact_secrets_in_value(&mut item, secrets);
+                map.entry(key).or_insert(item);
             }
+        }
+    }
+}
+
+fn redact_secrets_in_text(text: &mut String, secrets: &[String]) {
+    for secret in secrets {
+        if text.contains(secret) {
+            *text = text.replace(secret, REDACTED_SEGMENT);
         }
     }
 }
@@ -322,6 +329,8 @@ pub fn read_request_records_at(path: &Path, limit: usize) -> std::io::Result<Vec
     match migrate_request_log(path, limit) {
         Ok(migrated) => Ok(migrated),
         Err(error) if log_is_not_writable(&error) => Ok(records),
+        // `pcl requests clear` removed the log while this read waited for it.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error),
     }
 }
@@ -350,7 +359,7 @@ fn read_request_window(path: &Path, limit: usize) -> std::io::Result<Vec<Value>>
 
 fn scan_readable_request_log(path: &Path, limit: usize) -> std::io::Result<(Vec<Value>, bool)> {
     let file = fs::File::open(path)?;
-    Ok(scan_request_window(BufReader::new(file), limit))
+    scan_request_window(BufReader::new(file), limit)
 }
 
 /// Rewrites a legacy log by renaming a new file over `path`. Lines outside
@@ -360,7 +369,7 @@ fn migrate_request_log(path: &Path, limit: usize) -> std::io::Result<Vec<Value>>
     let mut file = lock_opened_request_log(path, file, || open_request_log_read_write(path))?;
     let (records, changed) = {
         let reader = BufReader::new(&file);
-        scan_request_window(reader, limit)
+        scan_request_window(reader, limit)?
     };
     if changed && request_log_owned_by_current_user(path)? {
         replace_request_log(path, &mut file)?;
@@ -417,7 +426,8 @@ fn log_is_not_writable(error: &std::io::Error) -> bool {
 }
 
 /// `file` is already open. After `lock()`, a migration may have renamed a new
-/// inode onto `path`, so this loops until the handle is the file at `path`.
+/// inode onto `path`, or `pcl requests clear` may have removed it, so this
+/// loops until the handle is the file at `path`.
 fn lock_opened_request_log(
     path: &Path,
     mut file: fs::File,
@@ -443,7 +453,11 @@ fn log_handle_matches_path(path: &Path, file: &fs::File) -> std::io::Result<bool
     {
         use std::os::unix::fs::MetadataExt;
         let opened = file.metadata()?;
-        let current = fs::symlink_metadata(path)?;
+        let current = match fs::symlink_metadata(path) {
+            Ok(current) => current,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
         Ok(opened.ino() == current.ino() && opened.dev() == current.dev())
     }
     #[cfg(not(unix))]
@@ -465,21 +479,43 @@ fn map_request_log_open_error(path: &Path, error: std::io::Error) -> std::io::Er
     }
 }
 
-fn scan_request_window<R: BufRead>(reader: R, limit: usize) -> (Vec<Value>, bool) {
+/// A read error fails the scan, so a partial history is never reported as
+/// complete or used to decide whether the log needs migrating.
+fn scan_request_window<R: BufRead>(reader: R, limit: usize) -> std::io::Result<(Vec<Value>, bool)> {
     let mut records = VecDeque::new();
     let mut changed = false;
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            // A partial scan must not replace the rest of the file.
-            return (Vec::from(records), false);
-        };
-        changed |= note_request_line(&mut records, &line, limit);
-    }
-    (Vec::from(records), changed)
+    for_each_log_line(reader, |line| {
+        changed |= note_request_line(&mut records, line, limit);
+        Ok(())
+    })?;
+    Ok((Vec::from(records), changed))
 }
 
-fn note_request_line(records: &mut VecDeque<Value>, line: &str, limit: usize) -> bool {
-    let Ok(mut record) = serde_json::from_str::<Value>(line) else {
+/// Calls `visit` with each line, without its `\n` or `\r\n`. Lines are bytes:
+/// one line that is not UTF-8, such as a torn write, is left for the caller to
+/// skip or copy instead of ending the read.
+fn for_each_log_line<R: BufRead>(
+    mut reader: R,
+    mut visit: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        visit(&line)?;
+    }
+}
+
+fn note_request_line(records: &mut VecDeque<Value>, line: &[u8], limit: usize) -> bool {
+    let Ok(mut record) = serde_json::from_slice::<Value>(line) else {
         return false;
     };
     let changed = request_path_needs_redaction(&record);
@@ -589,27 +625,25 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
+/// Lines that are not JSON, including ones that are not UTF-8, are copied as
+/// they are.
 fn copy_migrated_lines(file: &mut fs::File, output: &mut impl Write) -> std::io::Result<()> {
     let reader = BufReader::new(std::io::Read::by_ref(file));
-    for stored in reader.lines() {
-        let stored = stored?;
-        write_migrated_line(&stored, output)?;
-    }
-    Ok(())
+    for_each_log_line(reader, |stored| write_migrated_line(stored, output))
 }
 
-fn write_migrated_line(line: &str, output: &mut impl Write) -> std::io::Result<()> {
+fn write_migrated_line(line: &[u8], output: &mut impl Write) -> std::io::Result<()> {
     if let Some(redacted) = redacted_request_line(line)? {
         output.write_all(redacted.as_bytes())?;
     } else {
-        output.write_all(line.as_bytes())?;
+        output.write_all(line)?;
     }
     output.write_all(b"\n")?;
     Ok(())
 }
 
-fn redacted_request_line(line: &str) -> std::io::Result<Option<String>> {
-    let Ok(mut record) = serde_json::from_str::<Value>(line) else {
+fn redacted_request_line(line: &[u8]) -> std::io::Result<Option<String>> {
+    let Ok(mut record) = serde_json::from_slice::<Value>(line) else {
         return Ok(None);
     };
     if !request_path_needs_redaction(&record) {
@@ -630,6 +664,17 @@ pub fn clear_request_log_at(path: &Path) -> std::io::Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
+    // Unlink under the same lock that appends and migrations take. A migration
+    // that read the old log then finishes before the unlink instead of renaming
+    // its rewrite over the cleared path, and a waiting append reopens a new log.
+    // A log this process cannot open for writing is removed unlocked, as before.
+    let locked = open_request_log_read_write(path)
+        .and_then(|file| lock_opened_request_log(path, file, || open_request_log_read_write(path)));
+    let _lock = match locked {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => None,
+    };
     fs::remove_file(path)?;
     Ok(true)
 }
@@ -962,6 +1007,52 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_is_not_utf8_does_not_stop_listing_or_migration() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let path = temp_dir.path().join("requests.jsonl");
+        let route = format!("/invitations/{INVITATION_TOKEN}/preview");
+        let torn = b"{\"path\":\"/health\",\"note\":\"\xe2\x82\"}";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            json!({"path": route, "request_id": "legacy"})
+                .to_string()
+                .as_bytes(),
+        );
+        body.push(b'\n');
+        body.extend_from_slice(torn);
+        body.push(b'\n');
+        body.extend_from_slice(
+            json!({"path": "/health", "request_id": "after"})
+                .to_string()
+                .as_bytes(),
+        );
+        body.push(b'\n');
+        fs::write(&path, &body).expect("seed request log");
+
+        let records = read_request_records_at(&path, 10).expect("list past the torn line");
+        let ids = records
+            .iter()
+            .map(|record| record["request_id"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["legacy", "after"]);
+        assert_eq!(records[0]["path"], "/invitations/<redacted>/preview");
+
+        let migrated = fs::read(&path).expect("read migrated log");
+        assert!(
+            !String::from_utf8_lossy(&migrated).contains(INVITATION_TOKEN),
+            "the torn line kept the invitation token on disk"
+        );
+        assert!(
+            migrated.windows(torn.len() + 2).any(|window| {
+                window[0] == b'\n'
+                    && &window[1..=torn.len()] == torn
+                    && window[torn.len() + 1] == b'\n'
+            }),
+            "the torn line was not kept as it was"
+        );
+    }
+
+    #[test]
     fn read_request_records_at_migrates_even_when_the_window_is_empty() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let path = temp_dir.path().join("requests.jsonl");
@@ -1097,6 +1188,39 @@ mod tests {
         assert!(after.contains("\"request_id\":\"legacy\""));
         assert!(after.contains("\"request_id\":\"after\""));
         assert!(!after.contains(INVITATION_TOKEN));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_waits_for_a_migration_instead_of_letting_it_restore_the_log() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let path = temp_dir.path().join("requests.jsonl");
+        fs::write(&path, "old\n").expect("seed log");
+        // Stand in for a migration that has locked the log and written its rewrite.
+        let migrating = open_request_log_read_write(&path).expect("open log");
+        let migrating =
+            lock_opened_request_log(&path, migrating, || open_request_log_read_write(&path))
+                .expect("lock log");
+        let rewrite = temp_dir.path().join(".requests.jsonl.migrate-test");
+        fs::write(&rewrite, "redacted old\n").expect("write rewrite");
+
+        let clear = std::thread::spawn({
+            let path = path.clone();
+            move || clear_request_log_at(&path)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            path.exists(),
+            "clear removed the log while a migration held it"
+        );
+
+        fs::rename(&rewrite, &path).expect("migration renames its rewrite");
+        drop(migrating);
+        assert!(clear.join().expect("clear thread").expect("clear"));
+        assert!(
+            !path.exists(),
+            "the migration's rewrite brought the cleared history back"
+        );
     }
 
     #[cfg(unix)]
@@ -1506,6 +1630,9 @@ mod tests {
                 "error": "invitation not found",
                 "url": format!("https://api.example/api/v1/invitations/{INVITATION_TOKEN}/preview"),
                 "nested": [{"note": format!("token {INVITATION_TOKEN}")}],
+                "errors": {
+                    format!("/api/v1/invitations/{INVITATION_TOKEN}/preview"): "unknown route",
+                },
             }),
         );
         let rendered = body.to_string();
@@ -1525,6 +1652,10 @@ mod tests {
                 .as_str()
                 .unwrap_or_default()
                 .contains("<redacted>")
+        );
+        assert_eq!(
+            body["errors"]["/api/v1/invitations/<redacted>/preview"],
+            "unknown route"
         );
 
         let untouched = scrub_invitation_tokens_in_value(
