@@ -1226,6 +1226,12 @@ mod tests {
         fs::write(&path, &body).expect("seed request log");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("widen log");
         if !disown_log(&path) {
+            // Passing tests hide their output, so a skip in CI would silently
+            // drop the only check that PCL leaves another user's log alone.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI must be able to chown the log to another user (root or passwordless sudo)"
+            );
             eprintln!(
                 "skipping migration_skips_a_log_owned_by_another_user: cannot chown the log to another user"
             );
