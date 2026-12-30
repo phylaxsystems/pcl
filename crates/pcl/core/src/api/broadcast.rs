@@ -284,9 +284,11 @@ fn parse_response<T: serde::de::DeserializeOwned>(
 
 /// Parses deploy-calldata and refuses an operation list pcl cannot show.
 ///
-/// Envelope shape errors stay `api.unexpected_response`. An unknown operation
-/// type or a missing field is a signing refusal, so the caller still gets the
-/// manual route.
+/// Envelope shape errors stay `api.unexpected_response`. A noop that lists
+/// operations is the same shape error, even when an entry does not decode:
+/// there is no calldata to sign. On a non-noop, an unknown operation type or
+/// a missing field is a signing refusal, so the caller still gets the manual
+/// route.
 fn parse_release_deploy_calldata(
     project: &str,
     release_id: &str,
@@ -307,6 +309,20 @@ fn parse_release_deploy_calldata(
         object.insert("operations".to_string(), Value::Array(Vec::new()));
     }
     let mut parsed: ReleaseDeployCalldataResponse = parse_response("deploy-calldata", &envelope)?;
+    if parsed.is_noop {
+        if !parsed.calldata.is_empty() {
+            return Err(ApiCommandError::UnexpectedResponse {
+                endpoint: "deploy-calldata",
+                reason: "noop response unexpectedly included transaction calldata".to_string(),
+            });
+        }
+        if !operations.is_empty() {
+            return Err(ApiCommandError::UnexpectedResponse {
+                endpoint: "deploy-calldata",
+                reason: "noop response unexpectedly included operations".to_string(),
+            });
+        }
+    }
     parsed.operations = decode_deploy_operations(project, release_id, &operations)?;
     Ok(parsed)
 }
@@ -3353,6 +3369,30 @@ mod tests {
                 }
             ),
             "{err:?}"
+        );
+
+        let undecodable_noop = parse_release_deploy_calldata(
+            DEPLOY_PROJECT,
+            "rel-1",
+            &json!({
+                "chainId": 1,
+                "stateOracleAddress": "0x0101010101010101010101010101010101010101",
+                "operations": [{ "type": "setManager" }],
+                "calldata": [],
+                "isNoop": true,
+                "message": "Everything already deployed",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &undecodable_noop,
+                ApiCommandError::UnexpectedResponse {
+                    endpoint: "deploy-calldata",
+                    reason,
+                } if reason.contains("unexpectedly included operations")
+            ),
+            "{undecodable_noop:?}"
         );
         assert!(
             err.to_string().contains("unexpectedly included operations"),
