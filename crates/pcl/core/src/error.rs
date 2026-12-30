@@ -438,6 +438,21 @@ pub enum DeployError {
     },
 
     #[error(
+        "pcl deployed release {release_id} of project {project_id}, but the platform's confirmation does not name the release it confirmed, so pcl cannot verify it ({sent}). Re-running pcl deploy cannot undo the deploy. Check which release is active with `pcl releases list {project_id}`.",
+        sent = .deploy
+            .get("tx")
+            .and_then(|tx| tx.get("tx_hash"))
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| "no transaction was sent".to_string(), |hash| format!("deploy transaction {hash}"))
+    )]
+    ConfirmationUnverified {
+        project_id: uuid::Uuid,
+        release_id: String,
+        /// The broadcast flow's data (calldata, tx, confirmation).
+        deploy: Box<serde_json::Value>,
+    },
+
+    #[error(
         "Project {project_id} has more than one inactive release for environment {environment:?} that matches the current configuration ({release_ids:?}). pcl will not guess which interrupted run to resume. Inspect them with `pcl releases list {project_id}`, then activate or delete the extra releases and re-run `pcl deploy`."
     )]
     AmbiguousInactiveRelease {

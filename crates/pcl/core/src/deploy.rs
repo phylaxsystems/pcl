@@ -376,9 +376,16 @@ type AssertionKey = (String, Vec<String>, String);
 /// (label, address, display name, assertions).
 type ContractKey = (String, String, String, Vec<AssertionKey>);
 
-/// The same identity without platform-assigned assertion ids.
-/// The local payload can prove these fields. It cannot prove assertion ids.
-type LocalContractIdentity = (String, String, String, Vec<(String, Vec<String>)>);
+/// The same identity without platform-assigned assertion ids, borrowed from
+/// the document it describes. The local payload can prove these fields. It
+/// cannot prove assertion ids. Only a payload address is lowercased into a
+/// new string.
+type LocalContractIdentity<'a> = (
+    &'a str,
+    std::borrow::Cow<'a, str>,
+    &'a str,
+    Vec<(&'a str, &'a [String])>,
+);
 
 fn strict_string_array(value: &Value) -> Option<Vec<String>> {
     value
@@ -461,19 +468,19 @@ fn snapshot_matches(release_detail: &Value, wanted: &[ContractKey]) -> bool {
         .is_some_and(|snapshot| snapshot == wanted)
 }
 
-fn payload_local_identity(payload: &ProjectsCreateReleaseBody) -> Vec<LocalContractIdentity> {
+fn payload_local_identity(payload: &ProjectsCreateReleaseBody) -> Vec<LocalContractIdentity<'_>> {
     let mut set = Vec::new();
     for (label, contract) in &payload.contracts {
         let mut assertions = Vec::new();
         for assertion in &contract.assertions {
-            assertions.push(((*assertion.file).clone(), assertion.args.clone()));
+            assertions.push((assertion.file.as_str(), assertion.args.as_slice()));
         }
-        assertions.sort();
+        assertions.sort_unstable();
         assertions.dedup();
         set.push((
-            label.clone(),
-            (*contract.address).to_ascii_lowercase(),
-            contract.name.clone().unwrap_or_default(),
+            label.as_str(),
+            std::borrow::Cow::Owned((*contract.address).to_ascii_lowercase()),
+            contract.name.as_deref().unwrap_or_default(),
             assertions,
         ));
     }
@@ -481,16 +488,16 @@ fn payload_local_identity(payload: &ProjectsCreateReleaseBody) -> Vec<LocalContr
     set
 }
 
-fn without_assertion_ids(keys: &[ContractKey]) -> Vec<LocalContractIdentity> {
+fn without_assertion_ids(keys: &[ContractKey]) -> Vec<LocalContractIdentity<'_>> {
     keys.iter()
         .map(|(label, address, name, assertions)| {
             (
-                label.clone(),
-                address.clone(),
-                name.clone(),
+                label.as_str(),
+                std::borrow::Cow::Borrowed(address.as_str()),
+                name.as_str(),
                 assertions
                     .iter()
-                    .map(|(file, args, _assertion_id)| (file.clone(), args.clone()))
+                    .map(|(file, args, _assertion_id)| (file.as_str(), args.as_slice()))
                     .collect(),
             )
         })
@@ -528,28 +535,55 @@ async fn fetch_release_detail(
 }
 
 /// Why a fetched release detail is not release `release_id` of `project_ref`
-/// in `environment`, if it is not. A missing `id` or `projectId` is
-/// tolerated; any value present, and the environment, must match exactly.
+/// in `environment`, if it is not. The platform's release detail always has
+/// `id`, `projectId` and `environment`, so each is required and must match
+/// exactly.
 fn release_identity_mismatch(
     detail: &Value,
     project_ref: &str,
     environment: &str,
     release_id: &str,
 ) -> Option<&'static str> {
-    let absent_or = |field: &str, expected: &str| {
-        detail
-            .get(field)
-            .is_none_or(|value| value.as_str() == Some(expected))
-    };
-    if !absent_or("id", release_id) {
-        Some("release detail names another release id")
-    } else if !absent_or("projectId", project_ref) {
-        Some("release detail names another project")
-    } else if detail.get("environment").and_then(Value::as_str) != Some(environment) {
+    let field = |name: &str| detail.get(name).and_then(Value::as_str);
+    if field("id") != Some(release_id) {
+        Some("release detail id is missing or names another release")
+    } else if field("projectId") != Some(project_ref) {
+        Some("release detail projectId is missing or names another project")
+    } else if field("environment") != Some(environment) {
         Some("release environment is missing or does not match credible.toml")
     } else {
         None
     }
+}
+
+/// Why a fetched release detail is not the reviewed release, if it is not:
+/// its identity, then its stored snapshot.
+fn reviewed_release_mismatch(
+    detail: &Value,
+    project_ref: &str,
+    environment: &str,
+    release_id: &str,
+    wanted: &[ContractKey],
+) -> Option<&'static str> {
+    release_identity_mismatch(detail, project_ref, environment, release_id).or_else(|| {
+        (!snapshot_matches(detail, wanted))
+            .then_some("stored snapshot does not match the reviewed preview")
+    })
+}
+
+/// A release diff in a comparable form: every contract and assertion with its
+/// change type, including removals and previous assertion ids. Assertion
+/// order carries no meaning, so it is sorted.
+fn canonical_diff(diff: &impl serde::Serialize) -> Result<Value, serde_json::Error> {
+    let mut diff = serde_json::to_value(diff)?;
+    if let Some(contracts) = diff.get_mut("contracts").and_then(Value::as_object_mut) {
+        for contract in contracts.values_mut() {
+            if let Some(assertions) = contract.get_mut("assertions").and_then(Value::as_array_mut) {
+                assertions.sort_by_cached_key(Value::to_string);
+            }
+        }
+    }
+    Ok(diff)
 }
 
 /// Whether a platform-supplied release id is a hyphenated UUID, the only
@@ -575,8 +609,9 @@ pub fn release_inspection_actions<'a>(
 }
 
 /// The confirmation is the platform's report of what it activated. pcl has
-/// already broadcast and confirmed by now, so a mismatch keeps the deploy
-/// data. Release ids are UUIDs, so case is not significant.
+/// already broadcast and confirmed by now, so a confirmation that names
+/// another release, or names none, keeps the deploy data. Release ids are
+/// UUIDs, so case is not significant.
 fn confirmed_release_matches(
     deploy_data: Value,
     project_id: Uuid,
@@ -588,7 +623,8 @@ fn confirmed_release_matches(
         .and_then(Value::as_str)
         .map(str::to_owned);
     match confirmed {
-        Some(confirmed) if !confirmed.eq_ignore_ascii_case(release_id) => {
+        Some(confirmed) if confirmed.eq_ignore_ascii_case(release_id) => Ok(deploy_data),
+        Some(confirmed) => {
             Err(DeployError::ConfirmedReleaseMismatch {
                 project_id,
                 release_id: release_id.to_string(),
@@ -596,8 +632,24 @@ fn confirmed_release_matches(
                 deploy: Box::new(deploy_data),
             })
         }
-        _ => Ok(deploy_data),
+        None => {
+            Err(DeployError::ConfirmationUnverified {
+                project_id,
+                release_id: release_id.to_string(),
+                deploy: Box::new(deploy_data),
+            })
+        }
     }
+}
+
+/// The release `pcl deploy` selected or created, and the reviewed contract
+/// set its detail must keep while checks are polled.
+#[derive(Clone, Copy)]
+struct ReviewedRelease<'a> {
+    project_id: Uuid,
+    environment: &'a str,
+    release_id: &'a str,
+    wanted: &'a [ContractKey],
 }
 
 /// Deploy-gating verdict derived from a release detail response.
@@ -1321,26 +1373,33 @@ impl DeployArgs {
                     reason: "preview contract set does not match the locally built payload",
                 });
             };
-            let summaries = inactive_release_summaries(
-                &api,
-                config,
-                cli_args,
-                project_ref.as_str(),
-                &credible.environment,
-            )
-            .await?;
             // Every inactive release for this environment is a potential resume
             // candidate, not just the newest: an interrupted earlier run can leave
             // a matching inactive release behind a later, non-matching one. The
             // preview cannot vouch for any of them (it diffs against the active
             // release), so fetch each detail and compare its stored snapshot to the
-            // payload whether or not the preview reports changes.
-            let mut matched = Vec::new();
-            for candidate in &summaries {
-                let detail =
-                    fetch_release_detail(&api, config, cli_args, &project_ref, &candidate.id)
-                        .await?;
-                if snapshot_matches(&detail, &wanted) {
+            // payload whether or not the preview reports changes. The list and the
+            // details are separate reads: a matching release whose detail is no
+            // longer inactive means the list is stale, so it is read once more.
+            let mut reloaded = false;
+            let scan = loop {
+                let summaries = inactive_release_summaries(
+                    &api,
+                    config,
+                    cli_args,
+                    project_ref.as_str(),
+                    &credible.environment,
+                )
+                .await?;
+                let mut matched = Vec::new();
+                let mut stale = None;
+                for candidate in &summaries {
+                    let detail =
+                        fetch_release_detail(&api, config, cli_args, &project_ref, &candidate.id)
+                            .await?;
+                    if !snapshot_matches(&detail, &wanted) {
+                        continue;
+                    }
                     if let Some(reason) = release_identity_mismatch(
                         &detail,
                         &project_ref,
@@ -1353,10 +1412,26 @@ impl DeployArgs {
                             reason,
                         });
                     }
+                    if detail.get("status").and_then(Value::as_str) != Some("inactive") {
+                        stale = Some(candidate.id.clone());
+                        break;
+                    }
                     matched.push(candidate.clone());
                 }
-            }
-            let resume = match scan_inactive_matches(matched) {
+                match stale {
+                    None => break scan_inactive_matches(matched),
+                    Some(_) if !reloaded => reloaded = true,
+                    Some(release_id) => {
+                        return Err(DeployError::UnexpectedResponse {
+                            endpoint: "/projects/{project_id}/releases/{release_id}",
+                            reason: format!(
+                                "release {release_id} is listed as inactive but its detail is not, even after reloading the list"
+                            ),
+                        });
+                    }
+                }
+            };
+            let resume = match scan {
                 ResumeScan::None => None,
                 ResumeScan::One(candidate) => Some(candidate),
                 ResumeScan::Ambiguous(release_ids) => {
@@ -1417,28 +1492,16 @@ impl DeployArgs {
                     let release =
                         ApplyArgs::call_create_release(&client, &project_id, &payload).await?;
                     let release_id = release.id.to_string();
+                    // The created release's detail, identity and snapshot are
+                    // checked on every poll in `wait_for_checks`.
                     let mismatch = if release.diffed_against_release_id
                         != preview.diffed_against_release_id
                     {
                         Some("create response baseline does not match the reviewed preview")
-                    } else if preview_contract_set(&serde_json::to_value(&release)?).as_ref()
-                        != Some(&wanted)
-                    {
+                    } else if canonical_diff(&release.diff)? != canonical_diff(&preview.diff)? {
                         Some("create response diff does not match the reviewed preview")
                     } else {
-                        let detail =
-                            fetch_release_detail(&api, config, cli_args, &project_ref, &release_id)
-                                .await?;
-                        release_identity_mismatch(
-                            &detail,
-                            &project_ref,
-                            &credible.environment,
-                            &release_id,
-                        )
-                        .or_else(|| {
-                            (!snapshot_matches(&detail, &wanted))
-                                .then_some("stored snapshot does not match the reviewed preview")
-                        })
+                        None
                     };
                     if let Some(reason) = mismatch {
                         return Err(DeployError::ReleaseIntentMismatch {
@@ -1455,7 +1518,18 @@ impl DeployArgs {
             // Step 4: wait for deploy-gating checks
             // ------------------------------------------------------------------
             let check_state = self
-                .wait_for_checks(&api, config, cli_args, &project_ref, &release_id, human)
+                .wait_for_checks(
+                    &api,
+                    config,
+                    cli_args,
+                    &ReviewedRelease {
+                        project_id,
+                        environment: &credible.environment,
+                        release_id: &release_id,
+                        wanted: &wanted,
+                    },
+                    human,
+                )
                 .await?;
 
             // ------------------------------------------------------------------
@@ -1610,20 +1684,38 @@ impl DeployArgs {
             .map_err(DeployError::Apply)
     }
 
+    /// Polls the release's checks. Each detail must still be the reviewed
+    /// release before its checks are read, since its verdict is what lets the
+    /// deploy go on to signing.
     async fn wait_for_checks(
         &self,
         api: &ApiArgs,
         config: &mut CliConfig,
         cli_args: &CliArgs,
-        project_ref: &str,
-        release_id: &str,
+        reviewed: &ReviewedRelease<'_>,
         human: bool,
     ) -> Result<String, DeployError> {
+        let ReviewedRelease {
+            project_id,
+            environment,
+            release_id,
+            wanted,
+        } = *reviewed;
+        let project_ref = project_id.to_string();
         let deadline = std::time::Instant::now() + Duration::from_secs(self.check_timeout_secs);
         let mut delay = CHECK_POLL_INITIAL;
         loop {
             let detail =
-                fetch_release_detail(api, config, cli_args, project_ref, release_id).await?;
+                fetch_release_detail(api, config, cli_args, &project_ref, release_id).await?;
+            if let Some(reason) =
+                reviewed_release_mismatch(&detail, &project_ref, environment, release_id, wanted)
+            {
+                return Err(DeployError::ReleaseIntentMismatch {
+                    project_id,
+                    release_id: Some(release_id.to_string()),
+                    reason,
+                });
+            }
             match check_verdict(&detail) {
                 CheckVerdict::Passed => {
                     progress(human, "Deploy-gating checks passed");
@@ -1638,7 +1730,7 @@ impl DeployArgs {
                 }
                 CheckVerdict::Failed(status) => {
                     return Err(DeployError::ChecksFailed {
-                        project_id: Uuid::parse_str(project_ref).unwrap_or(Uuid::nil()),
+                        project_id,
                         release_id: release_id.to_string(),
                         status,
                     });
@@ -2364,8 +2456,8 @@ mod tests {
         let honest = json!({ "id": RELEASE, "projectId": PROJECT, "environment": "staging" });
         let cases: [(&str, &str, Value, bool); 11] = [
             ("honest", "", Value::Null, true),
-            ("id absent", "id", Value::Null, true),
-            ("projectId absent", "projectId", Value::Null, true),
+            ("id absent", "id", Value::Null, false),
+            ("projectId absent", "projectId", Value::Null, false),
             (
                 "other id",
                 "id",
@@ -2413,33 +2505,72 @@ mod tests {
     #[test]
     fn confirmed_release_decision_table() {
         const RELEASE: &str = "bbbbbbbb-2222-4222-8222-222222222222";
+        #[derive(Debug, PartialEq)]
+        enum Verdict {
+            Accepted,
+            OtherRelease,
+            Unverified,
+        }
         let cases = [
             (
                 "same release",
                 json!({ "confirm": { "releaseId": RELEASE } }),
-                true,
+                Verdict::Accepted,
             ),
             (
                 "same release, other case",
                 json!({ "confirm": { "releaseId": RELEASE.to_ascii_uppercase() } }),
-                true,
+                Verdict::Accepted,
             ),
-            ("no confirm body", Value::Null, true),
             (
                 "other release",
                 json!({ "confirm": { "releaseId": "cccccccc-2222-4222-8222-222222222222" } }),
-                false,
+                Verdict::OtherRelease,
+            ),
+            ("no deploy data", Value::Null, Verdict::Unverified),
+            (
+                "no confirm body",
+                json!({ "noop": true }),
+                Verdict::Unverified,
+            ),
+            (
+                "null confirm body",
+                json!({ "confirm": null }),
+                Verdict::Unverified,
+            ),
+            (
+                "empty confirm body",
+                json!({ "confirm": {} }),
+                Verdict::Unverified,
+            ),
+            (
+                "null release id",
+                json!({ "confirm": { "releaseId": null } }),
+                Verdict::Unverified,
+            ),
+            (
+                "numeric release id",
+                json!({ "confirm": { "releaseId": 7 } }),
+                Verdict::Unverified,
             ),
         ];
-        for (name, data, accepted) in cases {
-            let result = confirmed_release_matches(data.clone(), Uuid::nil(), RELEASE);
-            match result {
-                Ok(kept) => assert!(accepted && kept == data, "{name}"),
+        for (name, data, expected) in cases {
+            let verdict = match confirmed_release_matches(data.clone(), Uuid::nil(), RELEASE) {
+                Ok(kept) => {
+                    assert_eq!(kept, data, "{name}");
+                    Verdict::Accepted
+                }
                 Err(DeployError::ConfirmedReleaseMismatch { deploy, .. }) => {
-                    assert!(!accepted && *deploy == data, "{name}");
+                    assert_eq!(*deploy, data, "{name}");
+                    Verdict::OtherRelease
+                }
+                Err(DeployError::ConfirmationUnverified { deploy, .. }) => {
+                    assert_eq!(*deploy, data, "{name}");
+                    Verdict::Unverified
                 }
                 Err(other) => panic!("{name}: {other:?}"),
-            }
+            };
+            assert_eq!(verdict, expected, "{name}");
         }
     }
 
@@ -2930,6 +3061,7 @@ mod tests {
     const SUBSTITUTED_RELEASE: &str = "22222222-2222-4222-8222-222222222222";
     const REVIEWED_RELEASE: &str = "3333abcd-3333-4333-8333-333333333333";
     const OTHER_PROJECT: &str = "44444444-4444-4444-8444-444444444444";
+    const BUILT_ASSERTION_FILE: &str = "assertions/src/NoArgsAssertion.a.sol:NoArgsAssertion";
     const LEGACY_ASSERTION: &str =
         "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -2986,6 +3118,7 @@ mod tests {
         detail["id"] = json!(release_id);
         detail["projectId"] = json!(INTENT_PROJECT);
         detail["environment"] = json!("staging");
+        detail["status"] = json!("inactive");
         detail["checkSummary"] = json!({ "deployBlockingStatus": "no_checks" });
         detail
     }
@@ -3012,6 +3145,21 @@ mod tests {
         }])
     }
 
+    /// `contracts.mock` of the built fixture as preview and create report it.
+    fn built_contracts(args: &[&str]) -> Value {
+        let mut contracts = legacy_contracts();
+        contracts["mock"]["assertions"][0]["file"] = json!(BUILT_ASSERTION_FILE);
+        contracts["mock"]["assertions"][0]["args"] = json!(args);
+        contracts
+    }
+
+    /// `contracts.mock` of the built fixture as a stored snapshot has it.
+    fn built_snapshot() -> Value {
+        let mut contracts = snapshot_contracts(LEGACY_ASSERTION, &[]);
+        contracts["mock"]["assertions"][0]["file"] = json!(BUILT_ASSERTION_FILE);
+        contracts
+    }
+
     fn release_path(release_id: &str) -> String {
         format!("/api/v1/projects/{INTENT_PROJECT}/releases/{release_id}")
     }
@@ -3023,12 +3171,37 @@ mod tests {
     }
 
     impl IntentHarness {
+        /// A staging project of [`INTENT_PROJECT`] with no contracts.
         async fn start() -> Self {
+            Self::start_with_contracts("[contracts]\n").await
+        }
+
+        /// The repository's verify-project fixture, whose one assertion is
+        /// attached to `mock` and built for real by `pcl deploy`.
+        async fn start_with_built_assertion() -> Self {
+            let harness = Self::start_with_contracts(&format!(
+                "[contracts.mock]\naddress = \"0x0101010101010101010101010101010101010101\"\nname = \"Mock\"\n\n[[contracts.mock.assertions]]\nfile = \"{BUILT_ASSERTION_FILE}\"\n"
+            ))
+            .await;
+            let fixture =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/tests/fixtures/verify-project");
+            let root = harness.project_root.path();
+            std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+            std::fs::create_dir_all(root.join("assertions/src")).unwrap();
+            std::fs::copy(
+                fixture.join("assertions/src/NoArgsAssertion.a.sol"),
+                root.join("assertions/src/NoArgsAssertion.a.sol"),
+            )
+            .unwrap();
+            harness
+        }
+
+        async fn start_with_contracts(contracts: &str) -> Self {
             let project_root = tempfile::tempdir().unwrap();
             std::fs::write(
                 project_root.path().join("credible.toml"),
                 format!(
-                    "environment = \"staging\"\nproject_id = \"{INTENT_PROJECT}\"\n\n[contracts]\n"
+                    "environment = \"staging\"\nproject_id = \"{INTENT_PROJECT}\"\n\n{contracts}"
                 ),
             )
             .unwrap();
@@ -3247,8 +3420,8 @@ mod tests {
             ),
             "create response id {SUBSTITUTED_RELEASE} is not the locally reviewed empty release: {result:?}"
         );
-        // Once in the resume scan, once to bind the created id; never polled
-        // for checks.
+        // Once in the resume scan, once in the first check poll, which rejects
+        // the detail before reading its checks.
         detail.expect(2).assert_async().await;
         calldata.expect(0).assert_async().await;
         confirm.expect(0).assert_async().await;
@@ -3295,7 +3468,9 @@ mod tests {
             ("environment", Value::Null),
             ("id", json!(SUBSTITUTED_RELEASE)),
             ("id", json!(REVIEWED_RELEASE.to_ascii_uppercase())),
+            ("id", Value::Null),
             ("projectId", json!(OTHER_PROJECT)),
+            ("projectId", Value::Null),
         ] {
             let mut harness = IntentHarness::start().await;
             // The list labels the release staging; only its detail disagrees.
@@ -3396,7 +3571,17 @@ mod tests {
         let mut other_baseline = create_release_body(REVIEWED_RELEASE, &json!({}));
         other_baseline["diffedAgainstReleaseId"] = json!(SUBSTITUTED_RELEASE);
         let other_diff = create_release_body(REVIEWED_RELEASE, &legacy_contracts());
-        for (name, created) in [("baseline", other_baseline), ("diff", other_diff)] {
+        // The same surviving contracts (none), plus a removal the preview did
+        // not show.
+        let mut removed = legacy_contracts();
+        removed["mock"]["changeType"] = json!("removed");
+        removed["mock"]["assertions"][0]["changeType"] = json!("removed");
+        let other_removal = create_release_body(REVIEWED_RELEASE, &removed);
+        for (name, created) in [
+            ("baseline", other_baseline),
+            ("diff", other_diff),
+            ("removal", other_removal),
+        ] {
             let mut harness = IntentHarness::start().await;
             harness.mock_releases(json!([])).await;
             harness.mock_preview(true, &json!({})).await;
@@ -3433,6 +3618,149 @@ mod tests {
             detail.expect(0).assert_async().await;
             calldata.expect(0).assert_async().await;
             confirm.expect(0).assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn deploy_does_not_accept_checks_from_a_detail_that_names_another_release() {
+        let mut harness = IntentHarness::start().await;
+        harness
+            .mock_releases(inactive_summary(REVIEWED_RELEASE))
+            .await;
+        // The resume scan sees the honest detail. Every later read, which is
+        // the one whose checks would let the deploy sign, names another
+        // release and reports passing checks.
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let detail = harness
+            .server
+            .mock("GET", release_path(REVIEWED_RELEASE).as_str())
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request({
+                let reads = std::sync::Arc::clone(&reads);
+                move |_| {
+                    let mut detail = intent_detail(REVIEWED_RELEASE, json!({}));
+                    if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                        detail["id"] = json!(SUBSTITUTED_RELEASE);
+                        detail["checkSummary"] = json!({ "deployBlockingStatus": "all_passed" });
+                    }
+                    detail.to_string().into_bytes()
+                }
+            })
+            .create_async()
+            .await;
+        harness.mock_preview(false, &json!({})).await;
+        let (calldata, confirm) = harness
+            .mock_deploy(REVIEWED_RELEASE, REVIEWED_RELEASE)
+            .await;
+
+        let result = harness.run().await;
+
+        assert!(
+            matches!(
+                result,
+                Err(DeployError::ReleaseIntentMismatch { ref release_id, .. })
+                    if release_id.as_deref() == Some(REVIEWED_RELEASE)
+            ),
+            "{result:?}"
+        );
+        detail.expect(2).assert_async().await;
+        calldata.expect(0).assert_async().await;
+        confirm.expect(0).assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn deploy_rereads_a_stale_inactive_list_once_and_then_stops() {
+        let mut harness = IntentHarness::start().await;
+        let releases = harness
+            .mock_releases(inactive_summary(REVIEWED_RELEASE))
+            .await;
+        // The list still says inactive, but the release has since been
+        // activated.
+        let mut detail = intent_detail(REVIEWED_RELEASE, json!({}));
+        detail["status"] = json!("active");
+        let detail = harness
+            .mock_json("GET", &release_path(REVIEWED_RELEASE), 200, detail)
+            .await;
+        harness.mock_preview(false, &json!({})).await;
+        let (calldata, confirm) = harness
+            .mock_deploy(REVIEWED_RELEASE, REVIEWED_RELEASE)
+            .await;
+
+        let result = harness.run().await;
+
+        assert!(
+            matches!(result, Err(DeployError::UnexpectedResponse { ref reason, .. })
+                if reason.contains(REVIEWED_RELEASE)),
+            "{result:?}"
+        );
+        releases.expect(2).assert_async().await;
+        detail.expect(2).assert_async().await;
+        calldata.expect(0).assert_async().await;
+        confirm.expect(0).assert_async().await;
+    }
+
+    // The Foundry build blocks in place, which needs the multi-threaded
+    // runtime the CLI runs on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deploy_binds_a_real_build_on_create_and_resume() {
+        for (name, resume, args, accepted) in [
+            ("create", false, &[][..], true),
+            ("resume", true, &[][..], true),
+            ("create, other args", false, &["1"][..], false),
+            ("resume, other args", true, &["1"][..], false),
+        ] {
+            let mut harness = IntentHarness::start_with_built_assertion().await;
+            let contracts = built_contracts(args);
+            if resume {
+                harness
+                    .mock_releases(inactive_summary(REVIEWED_RELEASE))
+                    .await;
+            } else {
+                harness.mock_releases(json!([])).await;
+                harness
+                    .mock_json(
+                        "POST",
+                        &format!("/api/v1/projects/{INTENT_PROJECT}/releases"),
+                        201,
+                        create_release_body(REVIEWED_RELEASE, &contracts),
+                    )
+                    .await;
+            }
+            harness
+                .mock_json(
+                    "GET",
+                    &release_path(REVIEWED_RELEASE),
+                    200,
+                    intent_detail(REVIEWED_RELEASE, built_snapshot()),
+                )
+                .await;
+            harness.mock_preview(!resume, &contracts).await;
+            let (calldata, confirm) = harness
+                .mock_deploy(REVIEWED_RELEASE, REVIEWED_RELEASE)
+                .await;
+
+            let result = harness.run().await;
+
+            if accepted {
+                assert!(result.is_ok(), "{name}: {result:?}");
+                calldata.assert_async().await;
+                confirm.assert_async().await;
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(DeployError::ReleaseIntentMismatch {
+                            release_id: None,
+                            ..
+                        })
+                    ),
+                    "{name}: {result:?}"
+                );
+                calldata.expect(0).assert_async().await;
+                confirm.expect(0).assert_async().await;
+            }
         }
     }
 }

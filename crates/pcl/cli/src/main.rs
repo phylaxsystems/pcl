@@ -920,6 +920,17 @@ fn deploy_error_envelope(err: &DeployError) -> Value {
                         ),
                     )
                 }
+                DeployError::ConfirmationUnverified {
+                    project_id,
+                    release_id,
+                    ..
+                } => {
+                    (
+                        "deploy.confirmation_unverified",
+                        false,
+                        release_inspection_actions(*project_id, [release_id.as_str()]),
+                    )
+                }
                 DeployError::AmbiguousInactiveRelease { project_id, .. } => {
                     (
                         "deploy.inactive_release_ambiguous",
@@ -981,6 +992,17 @@ fn deploy_error_envelope(err: &DeployError) -> Value {
                     "confirmed_release_id".to_string(),
                     json!(confirmed_release_id),
                 );
+                error.insert("tx_hash".to_string(), deploy["tx"]["tx_hash"].clone());
+                error.insert("deploy".to_string(), (**deploy).clone());
+            }
+            if let DeployError::ConfirmationUnverified {
+                project_id,
+                release_id,
+                deploy,
+            } = err
+            {
+                error.insert("project_id".to_string(), json!(project_id));
+                error.insert("release_id".to_string(), json!(release_id));
                 error.insert("tx_hash".to_string(), deploy["tx"]["tx_hash"].clone());
                 error.insert("deploy".to_string(), (**deploy).clone());
             }
@@ -1753,6 +1775,30 @@ mod tests {
                 format!("pcl releases list {project}"),
             ])
         );
+    }
+
+    #[test]
+    fn deploy_unverified_confirmation_keeps_the_landed_transaction() {
+        let tx_hash = format!("0x{}", "cd".repeat(32));
+        let err = DeployError::ConfirmationUnverified {
+            project_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+            release_id: RELEASE_7.to_string(),
+            deploy: Box::new(json!({
+                "noop": false,
+                "tx": { "tx_hash": tx_hash, "chain_id": 1 },
+                "confirm": {},
+            })),
+        };
+
+        let envelope = deploy_error_envelope(&err);
+
+        assert_eq!(envelope["error"]["code"], "deploy.confirmation_unverified");
+        assert_eq!(envelope["error"]["recoverable"], false);
+        assert_eq!(envelope["error"]["release_id"], RELEASE_7);
+        assert_eq!(envelope["error"]["tx_hash"], tx_hash);
+        assert_eq!(envelope["error"]["deploy"]["confirm"], json!({}));
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&tx_hash), "{message}");
     }
 
     #[test]
