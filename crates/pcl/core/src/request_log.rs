@@ -668,12 +668,20 @@ pub fn clear_request_log_at(path: &Path) -> std::io::Result<bool> {
     // that read the old log then finishes before the unlink instead of renaming
     // its rewrite over the cleared path, and a waiting append reopens a new log.
     // A log this process cannot open for writing is removed unlocked, as before.
-    let locked = open_request_log_read_write(path)
-        .and_then(|file| lock_opened_request_log(path, file, || open_request_log_read_write(path)));
-    let _lock = match locked {
-        Ok(file) => Some(file),
+    // A lock or inode check that fails on a log it did open is returned, so the
+    // unlink never races a migration that holds the lock.
+    let file = match open_request_log_read_write(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => None,
+        Err(_) => {
+            fs::remove_file(path)?;
+            return Ok(true);
+        }
+    };
+    let _lock = match lock_opened_request_log(path, file, || open_request_log_read_write(path)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
     fs::remove_file(path)?;
     Ok(true)
