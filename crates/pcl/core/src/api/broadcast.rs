@@ -109,6 +109,25 @@ struct ReleaseDeployCalldataResponse {
     required_confirmations: Option<u64>,
 }
 
+/// The deploy-calldata envelope without `operations`.
+///
+/// Broadcast reads this from the borrowed body so a large batch is not copied
+/// before the first operation is checked. Operations are decoded separately,
+/// and a bad entry is a signing refusal.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseDeployCalldataEnvelope {
+    chain_id: u64,
+    state_oracle_address: Address,
+    #[serde(default)]
+    calldata: Vec<Bytes>,
+    is_noop: bool,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default, alias = "required_confirmations")]
+    required_confirmations: Option<u64>,
+}
+
 /// One entry of the deploy-calldata `operations` list, paired 1:1 with
 /// `calldata`.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -295,8 +314,8 @@ fn parse_release_deploy_calldata(
     body: &Value,
 ) -> Result<ReleaseDeployCalldataResponse, ApiCommandError> {
     let operations = match body.get("operations") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items.clone(),
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(items)) => items.as_slice(),
         Some(_) => {
             return Err(ApiCommandError::UnexpectedResponse {
                 endpoint: "deploy-calldata",
@@ -304,13 +323,16 @@ fn parse_release_deploy_calldata(
             });
         }
     };
-    let mut envelope = body.clone();
-    if let Some(object) = envelope.as_object_mut() {
-        object.insert("operations".to_string(), Value::Array(Vec::new()));
-    }
-    let mut parsed: ReleaseDeployCalldataResponse = parse_response("deploy-calldata", &envelope)?;
-    if parsed.is_noop {
-        if !parsed.calldata.is_empty() {
+    // Read the envelope from the borrowed body. The raw response is returned
+    // later, and a large batch should not be copied before the first check.
+    let envelope = ReleaseDeployCalldataEnvelope::deserialize(body).map_err(|error| {
+        ApiCommandError::UnexpectedResponse {
+            endpoint: "deploy-calldata",
+            reason: error.to_string(),
+        }
+    })?;
+    if envelope.is_noop {
+        if !envelope.calldata.is_empty() {
             return Err(ApiCommandError::UnexpectedResponse {
                 endpoint: "deploy-calldata",
                 reason: "noop response unexpectedly included transaction calldata".to_string(),
@@ -323,8 +345,15 @@ fn parse_release_deploy_calldata(
             });
         }
     }
-    parsed.operations = decode_deploy_operations(project, release_id, &operations)?;
-    Ok(parsed)
+    Ok(ReleaseDeployCalldataResponse {
+        chain_id: envelope.chain_id,
+        state_oracle_address: envelope.state_oracle_address,
+        calldata: envelope.calldata,
+        is_noop: envelope.is_noop,
+        message: envelope.message,
+        operations: decode_deploy_operations(project, release_id, operations)?,
+        required_confirmations: envelope.required_confirmations,
+    })
 }
 
 fn decode_deploy_operations(
@@ -335,7 +364,7 @@ fn decode_deploy_operations(
     operations
         .iter()
         .map(|operation| {
-            serde_json::from_value(operation.clone()).map_err(|_| {
+            DeployOperation::deserialize(operation).map_err(|_| {
                 unshowable_operations(project, release_id, "an operation cannot be decoded")
             })
         })
