@@ -770,9 +770,9 @@ fn unshowable_operations(project: &str, release_id: &str, reason: &str) -> ApiCo
         "release deploy",
         vec![
             format!(
-                "pcl releases calldata deploy {project} {release_id} --signer-address <signer-address> --json"
+                "pcl releases calldata deploy {project} {release_id} --signer-address <external-wallet-address> --json"
             ),
-            "Review the calldata, then sign {to: stateOracleAddress, data: StateOracle.batch(calldata)} with an external wallet".to_string(),
+            "Review the calldata, then sign {to: stateOracleAddress, data: StateOracle.batch(calldata)} with that external wallet; the platform builds the calldata for --signer-address".to_string(),
             format!(
                 "After it lands, confirm it: pcl releases deploy {project} {release_id} --field mode=transaction --field txHash=<tx-hash> --json"
             ),
@@ -2935,7 +2935,7 @@ mod tests {
         assert!(
             actions.iter().any(|action| {
                 action.contains(&format!(
-                    "pcl releases calldata deploy {DEPLOY_PROJECT} rel-1"
+                    "pcl releases calldata deploy {DEPLOY_PROJECT} rel-1 --signer-address <external-wallet-address>"
                 ))
             }),
             "{actions:?}"

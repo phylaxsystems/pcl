@@ -899,7 +899,9 @@ fn release_deploy_broadcast_refuses_an_unshowable_batch_before_any_send() {
         .collect::<Vec<_>>();
     assert!(
         next_actions.iter().any(|action| {
-            action.contains(&format!("pcl releases calldata deploy {project} release-1"))
+            action.contains(&format!(
+                "pcl releases calldata deploy {project} release-1 --signer-address <external-wallet-address>"
+            ))
         }),
         "{envelope}"
     );
