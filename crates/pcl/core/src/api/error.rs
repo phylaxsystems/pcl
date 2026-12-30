@@ -582,18 +582,16 @@ impl ApiCommandError {
             if let Some(request_id) = request_id {
                 error.insert("request_id".to_string(), json!(request_id));
             }
-            let http_body =
+            let mut http = json!({
+                "method": method,
+                "path": path,
+                "status": status,
+                "request_id": request_id,
+            });
+            // Moved in, so a large body is not copied again.
+            http["body"] =
                 crate::request_log::scrub_invitation_tokens_in_value(path, body.as_ref().clone());
-            error.insert(
-                "http".to_string(),
-                json!({
-                    "method": method,
-                    "path": path,
-                    "status": status,
-                    "request_id": request_id,
-                    "body": http_body,
-                }),
-            );
+            error.insert("http".to_string(), http);
             error.insert(
                 "mutation".to_string(),
                 json!({
