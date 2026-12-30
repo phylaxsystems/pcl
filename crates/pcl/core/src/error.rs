@@ -240,6 +240,49 @@ pub enum ApplyError {
 
     #[error("Failed to write structured output: {0}")]
     Output(#[from] crate::output::OutputError),
+
+    /// The serialized release body is larger than the release body limit.
+    #[error(
+        "Release body is {size} bytes, above the {limit}-byte release body limit. Hosted preview and create run on Vercel Functions, which reject bodies over 4.5 MB; for a platform that accepts larger bodies, set PCL_RELEASE_BODY_MAX_BYTES. Largest entries: {}",
+        format_release_body_largest(largest)
+    )]
+    ReleaseBodyTooLarge {
+        size: usize,
+        limit: usize,
+        largest: Vec<ReleaseBodyLargestEntry>,
+    },
+
+    #[error("PCL_RELEASE_BODY_MAX_BYTES must be a positive number of bytes, got {0:?}")]
+    InvalidReleaseBodyLimit(String),
+}
+
+/// One assertion entry named when a release body exceeds the hosted size limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseBodyLargestEntry {
+    /// Contract key from `credible.toml`.
+    pub contract: String,
+    /// Assertion file recorded on the release entry.
+    pub file: String,
+    /// Assertion contract name.
+    pub contract_name: String,
+    /// Serialized size of this assertion entry, in bytes.
+    pub bytes: usize,
+}
+
+fn format_release_body_largest(largest: &[ReleaseBodyLargestEntry]) -> String {
+    if largest.is_empty() {
+        return "none".to_string();
+    }
+    largest
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {} ({}) {} bytes",
+                entry.contract, entry.file, entry.contract_name, entry.bytes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 impl From<CredibleConfigError> for ApplyError {

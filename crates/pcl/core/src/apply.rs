@@ -20,7 +20,10 @@ use crate::{
         CredibleToml,
     },
     diff::PreviewResponse,
-    error::ApplyError,
+    error::{
+        ApplyError,
+        ReleaseBodyLargestEntry,
+    },
     output::{
         OutputStream,
         ok_envelope,
@@ -47,7 +50,10 @@ use pcl_common::args::{
     CliArgs,
     OutputMode,
 };
-use pcl_phoundry::build_and_flatten::BuildAndFlattenArgs;
+use pcl_phoundry::build_and_flatten::{
+    BuildAndFlattenArgs,
+    ReleaseBuilds,
+};
 use serde_json::{
     Value,
     json,
@@ -66,6 +72,33 @@ use std::{
 };
 use url::Url;
 use uuid::Uuid;
+
+/// Hosted preview and create requests run on Vercel Functions, which reject
+/// request bodies above 4.5 MB. Stay below that ceiling so PCL fails locally
+/// with a typed error instead of an opaque HTTP 413.
+pub const RELEASE_BODY_MAX_BYTES: usize = 4_400_000;
+
+/// Replaces [`RELEASE_BODY_MAX_BYTES`] for a platform that accepts larger
+/// bodies, such as a local devstack that does not run on Vercel Functions.
+const RELEASE_BODY_MAX_BYTES_ENV: &str = "PCL_RELEASE_BODY_MAX_BYTES";
+
+/// A release body whose serialized size is within the release body limit.
+/// [`ApplyArgs::build_payload`] is its only constructor, so preview and create
+/// send it without measuring it again.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct CheckedReleaseBody(ProjectsCreateReleaseBody);
+
+impl std::ops::Deref for CheckedReleaseBody {
+    type Target = ProjectsCreateReleaseBody;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// How many of the largest assertion entries to name when the body is too big.
+const RELEASE_BODY_LARGEST_ENTRIES: usize = 5;
 
 #[derive(clap::Parser, Debug)]
 #[command(
@@ -332,7 +365,7 @@ impl ApplyArgs {
     pub(crate) async fn call_preview(
         client: &GeneratedClient,
         project_id: &Uuid,
-        payload: &ProjectsCreateReleaseBody,
+        payload: &CheckedReleaseBody,
     ) -> Result<PreviewResponse, ApplyError> {
         let project_id_string = project_id.to_string();
         let endpoint = generated_operation_path(
@@ -364,7 +397,7 @@ impl ApplyArgs {
     pub(crate) async fn call_create_release(
         client: &GeneratedClient,
         project_id: &Uuid,
-        payload: &ProjectsCreateReleaseBody,
+        payload: &CheckedReleaseBody,
     ) -> Result<ProjectsCreateReleaseResponse, ApplyError> {
         let project_id_string = project_id.to_string();
         let endpoint = generated_operation_path(
@@ -373,7 +406,7 @@ impl ApplyArgs {
         )
         .unwrap_or_else(|| "projects.createRelease".to_string());
         match client
-            .projects_create_release(project_id, None, payload)
+            .projects_create_release(project_id, None, &payload.0)
             .await
         {
             Ok(response) => Ok(response.into_inner()),
@@ -384,8 +417,11 @@ impl ApplyArgs {
     pub(crate) fn build_payload(
         credible: &CredibleToml,
         root: &Path,
-    ) -> Result<(ProjectsCreateReleaseBody, Vec<(String, Bytes)>), ApplyError> {
+    ) -> Result<(CheckedReleaseBody, Vec<(String, Bytes)>), ApplyError> {
+        // Read before building, so a bad override fails without a project build.
+        let limit = release_body_limit(std::env::var_os(RELEASE_BODY_MAX_BYTES_ENV).as_deref())?;
         let mut built_assertions = HashMap::new();
+        let mut release_builds = ReleaseBuilds::default();
         let mut payload_contracts = HashMap::new();
         #[allow(unused_mut)]
         let mut verification_inputs: Vec<(String, Bytes)> = Vec::new();
@@ -403,7 +439,7 @@ impl ApplyArgs {
                         assertion_contract: identity.lookup_key(),
                         contracts: identity.contracts_dir(),
                     }
-                    .run()
+                    .run_for_release(&mut release_builds)
                     .map_err(ApplyError::BuildFailed)?;
                     built_assertions.insert(build_key.clone(), output);
                 }
@@ -434,15 +470,13 @@ impl ApplyArgs {
         let environment = parse_field(&credible.environment, "environment")?;
         let assertions_dir = parse_field("assertions", "assertions dir")?;
 
-        Ok((
-            ProjectsCreateReleaseBody {
-                environment,
-                assertions_dir,
-                contracts: payload_contracts,
-                compiler_args: vec![],
-            },
-            verification_inputs,
-        ))
+        let payload = ProjectsCreateReleaseBody {
+            environment,
+            assertions_dir,
+            contracts: payload_contracts,
+            compiler_args: vec![],
+        };
+        Ok((check_release_body(payload, limit)?, verification_inputs))
     }
 
     #[cfg(feature = "credible")]
@@ -609,6 +643,15 @@ fn build_assertion_item(
         )?),
         bytecode: parse_field(&built.bytecode, "bytecode")?,
         flattened_source: parse_field(&built.flattened_source, "flattened source")?,
+        compiler_input: built
+            .compiler_input
+            .as_deref()
+            .map(|input| parse_field(input, "compiler input"))
+            .transpose()?,
+        compiler_source_path: Some(parse_field(
+            &built.compilation_target,
+            "compiler source path",
+        )?),
         compiler_version: parse_field(&built.compiler_version, "compiler version")?,
         contract_name: parse_field(contract_name, "contract name")?,
         evm_version: parse_field(&built.evm_version, "evm version")?,
@@ -700,6 +743,80 @@ fn generated_error_body_string(body: &Value) -> String {
         .map_or_else(|| body.to_string(), ToString::to_string)
 }
 
+/// Fails when the serialized release body is larger than `limit` bytes.
+fn check_release_body(
+    payload: ProjectsCreateReleaseBody,
+    limit: usize,
+) -> Result<CheckedReleaseBody, ApplyError> {
+    let size = serialized_len(&payload)?;
+    if size > limit {
+        return Err(ApplyError::ReleaseBodyTooLarge {
+            size,
+            limit,
+            largest: largest_release_body_entries(&payload)?,
+        });
+    }
+    Ok(CheckedReleaseBody(payload))
+}
+
+/// The compact JSON size the generated client sends, counted without a buffer.
+fn serialized_len(value: &impl serde::Serialize) -> Result<usize, serde_json::Error> {
+    struct ByteCounter(usize);
+
+    impl Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+/// The `PCL_RELEASE_BODY_MAX_BYTES` byte count when set, else the hosted limit.
+fn release_body_limit(override_value: Option<&std::ffi::OsStr>) -> Result<usize, ApplyError> {
+    let Some(value) = override_value else {
+        return Ok(RELEASE_BODY_MAX_BYTES);
+    };
+    value
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .ok_or_else(|| ApplyError::InvalidReleaseBodyLimit(value.to_string_lossy().into_owned()))
+}
+
+fn largest_release_body_entries(
+    payload: &ProjectsCreateReleaseBody,
+) -> Result<Vec<ReleaseBodyLargestEntry>, ApplyError> {
+    let mut entries = Vec::new();
+    for (contract, value) in &payload.contracts {
+        for assertion in &value.assertions {
+            entries.push(ReleaseBodyLargestEntry {
+                contract: contract.clone(),
+                file: assertion.file.to_string(),
+                contract_name: assertion.contract_name.to_string(),
+                bytes: serialized_len(assertion)?,
+            });
+        }
+    }
+    entries.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| left.contract.cmp(&right.contract))
+            .then_with(|| left.file.cmp(&right.file))
+            .then_with(|| left.contract_name.cmp(&right.contract_name))
+    });
+    entries.truncate(RELEASE_BODY_LARGEST_ENTRIES);
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,6 +827,7 @@ mod tests {
         Param,
         StateMutability,
     };
+    use dapp_api_client::generated::client::types::ProjectsPreviewReleaseBodyContractsValueAssertionsItem;
     use pcl_phoundry::build_and_flatten::BuildAndFlatOutput;
 
     fn apply_args_with_url(api_url: Option<&str>) -> ApplyArgs {
@@ -771,10 +889,12 @@ mod tests {
     fn make_built(abi: JsonAbi) -> BuildAndFlatOutput {
         BuildAndFlatOutput {
             compiler_version: "v0.8.28+commit.7893614a".to_string(),
+            compilation_target: "src/A.a.sol".into(),
             flattened_source: "// SPDX\ncontract A {}".to_string(),
             abi,
             bytecode: "0x6080".to_string(),
             evm_version: "paris".to_string(),
+            compiler_input: Some(r#"{"language":"Solidity"}"#.into()),
             ..Default::default()
         }
     }
@@ -810,6 +930,15 @@ mod tests {
             .expect("signature is forwarded");
         assert_eq!(sig.as_str(), "constructor(address)");
         assert_eq!(item.args, assertion.args);
+        let wire = serde_json::to_value(item).expect("item serializes");
+        assert_eq!(wire["compilerInput"], r#"{"language":"Solidity"}"#);
+        assert_eq!(wire["compilerSourcePath"], "src/A.a.sol");
+        let preview: ProjectsPreviewReleaseBodyContractsValueAssertionsItem =
+            serde_json::from_value(wire.clone()).expect("preview accepts the create item");
+        assert_eq!(
+            serde_json::to_value(preview).expect("preview serializes"),
+            wire
+        );
     }
 
     #[test]
@@ -1024,5 +1153,120 @@ mod tests {
             assertion.file.as_str().to_string(),
             assertion.flattened_source.as_str().to_string(),
         ))
+    }
+
+    fn release_body_with_inputs(large_input: &str, small_input: &str) -> ProjectsCreateReleaseBody {
+        serde_json::from_value(json!({
+            "assertionsDir": "assertions",
+            "environment": "production",
+            "contracts": {
+                "vault": {
+                    "address": "0x0000000000000000000000000000000000000001",
+                    "name": "Vault",
+                    "assertions": [{
+                        "file": "src/Large.a.sol",
+                        "args": [],
+                        "bytecode": "0x6080",
+                        "flattenedSource": "contract Large {}",
+                        "compilerInput": large_input,
+                        "compilerSourcePath": "src/Large.a.sol",
+                        "compilerVersion": "0.8.28",
+                        "contractName": "Large",
+                        "evmVersion": "paris",
+                        "optimizerRuns": 200
+                    }]
+                },
+                "other": {
+                    "address": "0x0000000000000000000000000000000000000002",
+                    "name": "Other",
+                    "assertions": [{
+                        "file": "src/Small.a.sol",
+                        "args": [],
+                        "bytecode": "0x6080",
+                        "flattenedSource": "contract Small {}",
+                        "compilerInput": small_input,
+                        "compilerSourcePath": "src/Small.a.sol",
+                        "compilerVersion": "0.8.28",
+                        "contractName": "Small",
+                        "evmVersion": "paris",
+                        "optimizerRuns": 200
+                    }]
+                }
+            }
+        }))
+        .expect("release body")
+    }
+
+    /// Builds a body whose serialized size is exactly `target` bytes.
+    ///
+    /// The large entry's `compilerInput` is ASCII, so each extra character
+    /// adds one serialized byte.
+    fn payload_of_serialized_size(target: usize) -> ProjectsCreateReleaseBody {
+        let payload = release_body_with_inputs("x", "{}");
+        let size = serde_json::to_vec(&payload).expect("serialize").len();
+        assert!(size < target, "base payload is already {size} bytes");
+        let payload = release_body_with_inputs(&format!("x{}", "a".repeat(target - size)), "{}");
+        let size = serde_json::to_vec(&payload).expect("serialize").len();
+        assert_eq!(size, target);
+        payload
+    }
+
+    #[test]
+    fn release_body_at_the_hosted_limit_is_accepted() {
+        let payload = payload_of_serialized_size(RELEASE_BODY_MAX_BYTES);
+        check_release_body(payload, RELEASE_BODY_MAX_BYTES).expect("limit is inclusive");
+    }
+
+    #[test]
+    fn release_body_limit_takes_a_positive_override_and_rejects_others() {
+        use std::ffi::OsStr;
+
+        assert_eq!(release_body_limit(None).expect("default"), 4_400_000);
+        assert_eq!(
+            release_body_limit(Some(OsStr::new("20000000"))).expect("override"),
+            20_000_000
+        );
+        for bad in ["", "0", "-1", "4.5MB", " 20000000"] {
+            assert!(
+                matches!(
+                    release_body_limit(Some(OsStr::new(bad))),
+                    Err(ApplyError::InvalidReleaseBodyLimit(ref value)) if value == bad
+                ),
+                "{bad:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn release_body_just_over_the_hosted_limit_is_rejected() {
+        let payload = payload_of_serialized_size(RELEASE_BODY_MAX_BYTES + 1);
+        let size = RELEASE_BODY_MAX_BYTES + 1;
+
+        let err = check_release_body(payload, RELEASE_BODY_MAX_BYTES).expect_err("over limit");
+        match err {
+            ApplyError::ReleaseBodyTooLarge {
+                size: reported,
+                limit,
+                largest,
+            } => {
+                assert_eq!(reported, size);
+                assert_eq!(limit, RELEASE_BODY_MAX_BYTES);
+                assert_eq!(largest[0].contract, "vault");
+                assert_eq!(largest[0].file, "src/Large.a.sol");
+                assert_eq!(largest[0].contract_name, "Large");
+                assert!(largest[0].bytes > largest[1].bytes);
+                assert_eq!(largest[1].file, "src/Small.a.sol");
+                let message = ApplyError::ReleaseBodyTooLarge {
+                    size: reported,
+                    limit,
+                    largest,
+                }
+                .to_string();
+                assert!(message.contains(&reported.to_string()), "{message}");
+                assert!(message.contains(&limit.to_string()), "{message}");
+                assert!(message.contains("src/Large.a.sol"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 }

@@ -46,6 +46,8 @@ pub enum PhoundryError {
     ArtifactTargetMismatch { requested: String, actual: String },
     #[error("compiled source {path} does not match the artifact that was just built")]
     SourceHashMismatch { path: String },
+    #[error("Compiler input for {contract} cannot reproduce the project build: {reason}")]
+    ReleaseInputNotReproducible { contract: String, reason: String },
     #[error("Invalid path: {0:?}")]
     InvalidPath(PathBuf),
     #[error("Directory not found: {0:?}")]

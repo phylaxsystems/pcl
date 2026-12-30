@@ -37,6 +37,7 @@ use pcl_core::{
         ConfigError,
         DeployError,
         PlatformError,
+        ReleaseBodyLargestEntry,
     },
     output::command_for_mode,
     platform::{
@@ -411,6 +412,14 @@ fn apply_error_envelope(err: &ApplyError) -> Value {
             "pcl apply --dry-run",
         );
     }
+    if let ApplyError::ReleaseBodyTooLarge {
+        size,
+        limit,
+        largest,
+    } = err
+    {
+        return release_body_too_large_envelope(err, *size, *limit, largest);
+    }
 
     let (code, message, next_actions): (&str, String, &[&str]) = match err {
         ApplyError::NoAuthToken => {
@@ -467,6 +476,13 @@ fn apply_error_envelope(err: &ApplyError) -> Value {
                 &["pcl build", "pcl apply --dry-run"],
             )
         }
+        ApplyError::InvalidReleaseBodyLimit(_) => {
+            (
+                "config.invalid_release_body_limit",
+                err.to_string(),
+                &["Unset PCL_RELEASE_BODY_MAX_BYTES, or set it to a positive number of bytes"],
+            )
+        }
         ApplyError::NoProjectsFound => {
             (
                 "projects.none_for_account",
@@ -487,6 +503,37 @@ fn apply_error_envelope(err: &ApplyError) -> Value {
         }
     };
     simple_error_value(code, &message, true, next_actions)
+}
+
+fn release_body_too_large_envelope(
+    err: &ApplyError,
+    size: usize,
+    limit: usize,
+    largest: &[ReleaseBodyLargestEntry],
+) -> Value {
+    json!({
+        "status": "error",
+        "error": {
+            "code": "apply.release_body_too_large",
+            "message": err.to_string(),
+            "recoverable": false,
+            "size": size,
+            "limit": limit,
+            "largest": largest.iter().map(|entry| {
+                json!({
+                    "contract": entry.contract,
+                    "file": entry.file,
+                    "contract_name": entry.contract_name,
+                    "bytes": entry.bytes,
+                })
+            }).collect::<Vec<_>>(),
+        },
+        "next_actions": [
+            "Import fewer sources into the assertion files in error.largest, or attach each of them to fewer contracts in credible.toml",
+            "pcl verify --json",
+            "Only for a platform that accepts larger bodies, such as a local devstack: set PCL_RELEASE_BODY_MAX_BYTES and rerun",
+        ],
+    })
 }
 
 fn download_error_envelope(err: &DownloadError) -> Value {
@@ -2051,6 +2098,60 @@ mod tests {
         assert_eq!(
             envelope["warnings"][0]["code"],
             "assertion_spec.v2_unsupported"
+        );
+    }
+
+    #[test]
+    fn apply_release_body_too_large_is_typed_and_not_recoverable() {
+        let err = ApplyError::ReleaseBodyTooLarge {
+            size: 4_400_001,
+            limit: 4_400_000,
+            largest: vec![ReleaseBodyLargestEntry {
+                contract: "vault".to_string(),
+                file: "src/Large.a.sol".to_string(),
+                contract_name: "Large".to_string(),
+                bytes: 4_399_000,
+            }],
+        };
+
+        let envelope = apply_error_envelope(&err);
+
+        assert_eq!(envelope["status"], "error");
+        assert_eq!(envelope["error"]["code"], "apply.release_body_too_large");
+        assert_eq!(envelope["error"]["recoverable"], false);
+        assert_eq!(envelope["error"]["size"], 4_400_001);
+        assert_eq!(envelope["error"]["limit"], 4_400_000);
+        assert_eq!(envelope["error"]["largest"][0]["file"], "src/Large.a.sol");
+        assert_eq!(envelope["error"]["largest"][0]["bytes"], 4_399_000);
+        // A dry run builds the same body and fails the same way, so it must
+        // not be offered as a next step.
+        let actions = envelope["next_actions"].as_array().expect("next actions");
+        assert!(
+            actions
+                .iter()
+                .all(|action| !action.as_str().expect("action").contains("--dry-run")),
+            "{envelope}"
+        );
+        assert!(
+            actions.iter().any(|action| action == "pcl verify --json"),
+            "{envelope}"
+        );
+    }
+
+    #[test]
+    fn apply_invalid_release_body_limit_has_its_own_code() {
+        let envelope =
+            apply_error_envelope(&ApplyError::InvalidReleaseBodyLimit("abc".to_string()));
+
+        assert_eq!(
+            envelope["error"]["code"],
+            "config.invalid_release_body_limit"
+        );
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("PCL_RELEASE_BODY_MAX_BYTES")),
+            "{envelope}"
         );
     }
 }
