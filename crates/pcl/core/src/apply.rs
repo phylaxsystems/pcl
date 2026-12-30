@@ -78,6 +78,10 @@ use uuid::Uuid;
 /// with a typed error instead of an opaque HTTP 413.
 pub const RELEASE_BODY_MAX_BYTES: usize = 4_400_000;
 
+/// Replaces [`RELEASE_BODY_MAX_BYTES`] for a platform that accepts larger
+/// bodies, such as a local devstack that does not run on Vercel Functions.
+const RELEASE_BODY_MAX_BYTES_ENV: &str = "PCL_RELEASE_BODY_MAX_BYTES";
+
 /// How many of the largest assertion entries to name when the body is too big.
 const RELEASE_BODY_LARGEST_ENTRIES: usize = 5;
 
@@ -725,19 +729,32 @@ fn generated_error_body_string(body: &Value) -> String {
         .map_or_else(|| body.to_string(), ToString::to_string)
 }
 
-/// Fail when the serialized release body would exceed the hosted request limit.
+/// Fail when the serialized release body would exceed the release body limit.
 pub(crate) fn ensure_release_body_within_limit(
     payload: &ProjectsCreateReleaseBody,
 ) -> Result<(), ApplyError> {
+    let limit = release_body_limit(std::env::var_os(RELEASE_BODY_MAX_BYTES_ENV).as_deref())?;
     let size = serde_json::to_vec(payload)?.len();
-    if size <= RELEASE_BODY_MAX_BYTES {
+    if size <= limit {
         return Ok(());
     }
     Err(ApplyError::ReleaseBodyTooLarge {
         size,
-        limit: RELEASE_BODY_MAX_BYTES,
+        limit,
         largest: largest_release_body_entries(payload)?,
     })
+}
+
+/// The `PCL_RELEASE_BODY_MAX_BYTES` byte count when set, else the hosted limit.
+fn release_body_limit(override_value: Option<&std::ffi::OsStr>) -> Result<usize, ApplyError> {
+    let Some(value) = override_value else {
+        return Ok(RELEASE_BODY_MAX_BYTES);
+    };
+    value
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .ok_or_else(|| ApplyError::InvalidReleaseBodyLimit(value.to_string_lossy().into_owned()))
 }
 
 fn largest_release_body_entries(
@@ -1164,6 +1181,26 @@ mod tests {
     fn release_body_at_the_hosted_limit_is_accepted() {
         let payload = payload_of_serialized_size(RELEASE_BODY_MAX_BYTES);
         ensure_release_body_within_limit(&payload).expect("limit is inclusive");
+    }
+
+    #[test]
+    fn release_body_limit_takes_a_positive_override_and_rejects_others() {
+        use std::ffi::OsStr;
+
+        assert_eq!(release_body_limit(None).expect("default"), 4_400_000);
+        assert_eq!(
+            release_body_limit(Some(OsStr::new("20000000"))).expect("override"),
+            20_000_000
+        );
+        for bad in ["", "0", "-1", "4.5MB", " 20000000"] {
+            assert!(
+                matches!(
+                    release_body_limit(Some(OsStr::new(bad))),
+                    Err(ApplyError::InvalidReleaseBodyLimit(ref value)) if value == bad
+                ),
+                "{bad:?} was accepted"
+            );
+        }
     }
 
     #[test]

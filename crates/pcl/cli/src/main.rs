@@ -518,8 +518,9 @@ fn release_body_too_large_envelope(
             }).collect::<Vec<_>>(),
         },
         "next_actions": [
-            "Reduce assertion compilerInput and flattenedSource, or attach fewer contracts to the same assertion",
-            "pcl apply --dry-run --json",
+            "Import fewer sources into the assertion files in error.largest, or attach each of them to fewer contracts in credible.toml",
+            "pcl verify --json",
+            "Only for a platform that accepts larger bodies, such as a local devstack: set PCL_RELEASE_BODY_MAX_BYTES and rerun",
         ],
     })
 }
@@ -1834,5 +1835,18 @@ mod tests {
         assert_eq!(envelope["error"]["limit"], 4_400_000);
         assert_eq!(envelope["error"]["largest"][0]["file"], "src/Large.a.sol");
         assert_eq!(envelope["error"]["largest"][0]["bytes"], 4_399_000);
+        // A dry run builds the same body and fails the same way, so it must
+        // not be offered as a next step.
+        let actions = envelope["next_actions"].as_array().expect("next actions");
+        assert!(
+            actions
+                .iter()
+                .all(|action| !action.as_str().expect("action").contains("--dry-run")),
+            "{envelope}"
+        );
+        assert!(
+            actions.iter().any(|action| action == "pcl verify --json"),
+            "{envelope}"
+        );
     }
 }

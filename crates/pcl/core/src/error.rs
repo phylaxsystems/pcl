@@ -241,9 +241,9 @@ pub enum ApplyError {
     #[error("Failed to write structured output: {0}")]
     Output(#[from] crate::output::OutputError),
 
-    /// The serialized release body is larger than the hosted request limit.
+    /// The serialized release body is larger than the release body limit.
     #[error(
-        "Release body is {size} bytes, above the {limit}-byte limit for hosted preview and create (Vercel Functions reject bodies over 4.5 MB). Largest entries: {}",
+        "Release body is {size} bytes, above the {limit}-byte release body limit. Hosted preview and create run on Vercel Functions, which reject bodies over 4.5 MB; for a platform that accepts larger bodies, set PCL_RELEASE_BODY_MAX_BYTES. Largest entries: {}",
         format_release_body_largest(largest)
     )]
     ReleaseBodyTooLarge {
@@ -251,6 +251,9 @@ pub enum ApplyError {
         limit: usize,
         largest: Vec<ReleaseBodyLargestEntry>,
     },
+
+    #[error("PCL_RELEASE_BODY_MAX_BYTES must be a positive number of bytes, got {0:?}")]
+    InvalidReleaseBodyLimit(String),
 }
 
 /// One assertion entry named when a release body exceeds the hosted size limit.
