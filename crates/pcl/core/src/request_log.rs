@@ -221,7 +221,6 @@ fn redact_record_path_in_place(record: &mut Value) {
 
 /// `/dev/stderr` and `/dev/stdout` are symlinks. They are opened as devices
 /// and never created or chmodded. Every other path uses `O_NOFOLLOW`.
-#[cfg(unix)]
 fn is_supported_log_device(path: &Path) -> bool {
     path == Path::new("/dev/stderr") || path == Path::new("/dev/stdout")
 }
@@ -296,7 +295,9 @@ pub fn append_request_record_at(path: &Path, record: &Value) -> std::io::Result<
     let mut file = open_request_log(path)?;
     // Migration renames a new inode over the path. `lock()` can return a
     // handle for the unlinked file, so reopen until the inode matches.
-    if file.metadata()?.is_file() {
+    // A stream path is never migrated, and when the stream is redirected to
+    // a file the symlink's inode never matches it, so it is appended as is.
+    if !is_supported_log_device(path) && file.metadata()?.is_file() {
         file = lock_opened_request_log(path, file, || open_request_log(path))?;
     }
     file.write_all(&bytes)?;

@@ -1492,6 +1492,68 @@ fn api_request_logs_respect_config_dir() {
     );
 }
 
+/// `/dev/stderr` is a symlink, so its inode never matches a redirected file.
+/// The append must still finish and land in that file.
+#[cfg(unix)]
+#[test]
+fn request_log_on_redirected_stderr_appends_to_the_file() {
+    let temp_dir = tempfile::tempdir().expect("create temp config dir");
+    let stderr_path = temp_dir.path().join("stderr.log");
+    let stderr_file = fs::File::create(&stderr_path).expect("create stderr file");
+    let mut server = mockito::Server::new();
+    let health = server
+        .mock("GET", "/api/v1/health")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_header("x-request-id", "req-redirected-stderr")
+        .with_body(r#"{"healthy":true}"#)
+        .expect(1)
+        .create();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pcl"))
+        .env("PCL_REQUEST_LOG", "/dev/stderr")
+        .arg("--config-dir")
+        .arg(temp_dir.path())
+        .args([
+            "--json",
+            "api",
+            "--api-url",
+            &server.url(),
+            "--allow-unauthenticated",
+            "call",
+            "get",
+            "/health",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr_file)
+        .spawn()
+        .expect("run pcl api call");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll pcl") {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("pcl did not finish appending to redirected stderr");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    let stderr = fs::read_to_string(&stderr_path).expect("read stderr file");
+    assert!(status.success(), "api call failed: {stderr}");
+    health.assert();
+    assert!(
+        stderr.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|record| record["request_id"] == "req-redirected-stderr")
+        }),
+        "no request record in redirected stderr: {stderr}"
+    );
+}
+
 #[test]
 fn default_error_output_is_human_readable() {
     let config_dir = tempfile::tempdir().expect("config dir");
