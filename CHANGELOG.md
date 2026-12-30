@@ -6,6 +6,9 @@ All notable user-facing changes should be recorded here.
 
 ### Fixed
 
+- `pcl apply` and `pcl deploy` now release, and `pcl verify` now checks, the artifact compiled from the configured file rather than one matched by contract name alone.
+- Flattening now reads the source bytes that matched the artifact hashes, so a file that changes and is restored while flattening cannot change the uploaded source.
+
 - `pcl test` accepts assertion execution up to 3,000,000 gas instead of 300,000 by updating its pinned Phoundry revision. The active network budget remains operator-configured; this local test cap does not establish production protection.
 
 - Regeneration supports OpenAPI 22.0.0 operation IDs and fails explicitly if required typed methods disappear. Existing `pcl incidents` commands and exports use the API's invalidation routes. Raw API scripts must use the new operation IDs and `/invalidations` routes; JSON responses retain the server's invalidation field names. The unsupported `--dev-mode` filter returns a local error with migration guidance.
@@ -19,6 +22,7 @@ All notable user-facing changes should be recorded here.
 
 ### Breaking changes
 
+- `credible.toml` `file` entries and `pcl verify` paths must be project-root-relative. Bare names in `credible.toml` fail at config load. Paths without their directory fail and list where the contract was built. New error codes: `build.ambiguous_contract`, `build.artifact_target_mismatch`, and `build.source_hash_mismatch`.
 - Security: login envelopes (`pcl auth ensure`, `pcl auth refresh`, `pcl auth login --no-wait`, and the JSONL `auth.login_instructions` event) no longer include `data.device_secret`, and `data.poll_command` no longer carries `--device-secret`. The pending secret is stored in an owner-only (`0600`) file in the config directory and `pcl auth poll` reads it from there; the file is removed after a successful claim, a terminal session failure, or `pcl auth logout`. `poll_command` names `--config-dir` when one was given. `pcl auth poll --device-secret` is still accepted (hidden) so poll commands printed by earlier versions keep working. Device login requires `POST /api/v1/cli/auth/status`. If polling returns `auth.secure_polling_unsupported`, ask the platform operator to upgrade the server, then start a new login on the same platform.
 - Removed `pcl deployments`, including project deployment listing and `--confirm`. Inspect releases with `pcl releases list` and `pcl releases show`. Confirm a release deployment with `pcl releases deploy`.
 - Removed `pcl assertions --remove-info` and `--remove-calldata`. Assertion listing, detail, registered lookup, and adopter lookup remain.
