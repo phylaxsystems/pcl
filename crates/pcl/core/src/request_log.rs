@@ -12,6 +12,7 @@ use std::{
     io::{
         BufRead,
         BufReader,
+        BufWriter,
         Seek,
         SeekFrom,
         Write,
@@ -205,24 +206,27 @@ fn redact_record_path(record: &Value) -> Value {
     record
 }
 
-fn redact_record_path_in_place(record: &mut Value) {
+/// Returns whether the path held a token and was rewritten.
+fn redact_record_path_in_place(record: &mut Value) -> bool {
     let Some(path) = record.get("path").and_then(Value::as_str) else {
-        return;
+        return false;
     };
     let redacted = redact_sensitive_request_path(path);
     if redacted == path {
-        return;
+        return false;
     }
     let Some(object) = record.as_object_mut() else {
-        return;
+        return false;
     };
     object.insert("path".to_string(), Value::String(redacted));
+    true
 }
 
-/// `/dev/stderr` and `/dev/stdout` are symlinks. They are opened as devices
-/// and never created or chmodded. Every other path uses `O_NOFOLLOW`.
+/// `/dev/stderr` and `/dev/stdout` are symlinks on Unix. They are opened as
+/// devices and never created or chmodded. Every other path uses `O_NOFOLLOW`.
+/// Elsewhere these names are ordinary files and get the regular log handling.
 fn is_supported_log_device(path: &Path) -> bool {
-    path == Path::new("/dev/stderr") || path == Path::new("/dev/stdout")
+    cfg!(unix) && (path == Path::new("/dev/stderr") || path == Path::new("/dev/stdout"))
 }
 
 fn open_request_log(path: &Path) -> std::io::Result<fs::File> {
@@ -519,23 +523,15 @@ fn note_request_line(records: &mut VecDeque<Value>, line: &[u8], limit: usize) -
     let Ok(mut record) = serde_json::from_slice::<Value>(line) else {
         return false;
     };
-    let changed = request_path_needs_redaction(&record);
+    let changed = redact_record_path_in_place(&mut record);
     if limit == 0 {
         return changed;
     }
-    redact_record_path_in_place(&mut record);
     if records.len() == limit {
         records.pop_front();
     }
     records.push_back(record);
     changed
-}
-
-fn request_path_needs_redaction(record: &Value) -> bool {
-    record
-        .get("path")
-        .and_then(Value::as_str)
-        .is_some_and(|path| redact_sensitive_request_path(path) != path)
 }
 
 fn replace_request_log(path: &Path, file: &mut fs::File) -> std::io::Result<()> {
@@ -544,7 +540,11 @@ fn replace_request_log(path: &Path, file: &mut fs::File) -> std::io::Result<()> 
     remove_stale_migration_files(parent, &prefix)?;
     file.seek(SeekFrom::Start(0))?;
     let mut rewritten = named_migration_file(parent, &prefix)?;
-    copy_migrated_lines(file, &mut rewritten)?;
+    // Appends wait on the lock for the whole rewrite, so batch its writes.
+    let mut output = BufWriter::new(rewritten.as_file_mut());
+    copy_migrated_lines(file, &mut output)?;
+    output.flush()?;
+    drop(output);
     rewritten.as_file().sync_all()?;
     // `persist` renames over `path`. The old inode stays intact until the
     // rename, so a crash cannot leave a 0-byte log. The caller still holds
@@ -647,10 +647,9 @@ fn redacted_request_line(line: &[u8]) -> std::io::Result<Option<String>> {
     let Ok(mut record) = serde_json::from_slice::<Value>(line) else {
         return Ok(None);
     };
-    if !request_path_needs_redaction(&record) {
+    if !redact_record_path_in_place(&mut record) {
         return Ok(None);
     }
-    redact_record_path_in_place(&mut record);
     serde_json::to_string(&record)
         .map(Some)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
@@ -668,16 +667,23 @@ pub fn clear_request_log_at(path: &Path) -> std::io::Result<bool> {
     // Unlink under the same lock that appends and migrations take. A migration
     // that read the old log then finishes before the unlink instead of renaming
     // its rewrite over the cleared path, and a waiting append reopens a new log.
-    // A log this process cannot open for writing is removed unlocked, as before.
-    // A lock or inode check that fails on a log it did open is returned, so the
-    // unlink never races a migration that holds the lock.
+    // A log this process may not write, or a symlink it refuses to follow, is
+    // removed unlocked, as before. Any other open error, such as running out of
+    // file descriptors, and a lock or inode check that fails on a log it did
+    // open are returned, so the unlink never races a migration that holds the
+    // lock.
     let file = match open_request_log_read_write(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
+        {
             fs::remove_file(path)?;
             return Ok(true);
         }
+        Err(error) => return Err(error),
     };
     let _lock = match lock_opened_request_log(path, file, || open_request_log_read_write(path)) {
         Ok(file) => file,
@@ -1229,6 +1235,32 @@ mod tests {
         assert!(
             !path.exists(),
             "the migration's rewrite brought the cleared history back"
+        );
+    }
+
+    /// Only a symlink or a log this process may not write is unlinked without
+    /// the lock. Any other open error is returned and the path is kept.
+    #[cfg(unix)]
+    #[test]
+    fn clear_unlinks_without_the_lock_only_for_permission_or_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let target = temp_dir.path().join("unrelated.jsonl");
+        fs::write(&target, "keep\n").expect("seed target");
+        let link = temp_dir.path().join("linked.jsonl");
+        symlink(&target, &link).expect("symlink log");
+        assert!(clear_request_log_at(&link).expect("clear symlink log"));
+        assert!(fs::symlink_metadata(&link).is_err(), "symlink kept");
+        assert_eq!(fs::read_to_string(&target).expect("read target"), "keep\n");
+
+        // Opening a socket fails with neither a permission error nor `ELOOP`.
+        let socket = temp_dir.path().join("requests.jsonl");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
+        clear_request_log_at(&socket).expect_err("socket open error is returned");
+        assert!(
+            fs::symlink_metadata(&socket).is_ok(),
+            "clear unlinked the path without the lock"
         );
     }
 
