@@ -239,7 +239,7 @@ impl BuildAndFlattenArgs {
         let (id, artifact) = self.select(project_build)?;
         // Newly compiled: this build holds the job's full build info.
         if let Some(job) = compiled_job(project_build, &id.build_id) {
-            return self.release_output(project_build, config, &id, artifact, &job);
+            return self.release_output(project_build, config, &id, artifact, job);
         }
         // Cached: the build info retained for the job has its input when the build that
         // compiled it kept full build info. A build info ID hashes the compiler version and the
@@ -266,7 +266,7 @@ impl BuildAndFlattenArgs {
                 reason: "the private build kept no compiler input".into(),
             })
         })?;
-        self.release_output(private, private_config, &id, artifact, &job)
+        self.release_output(private, private_config, &id, artifact, job)
     }
 
     fn release_output(
@@ -1369,13 +1369,13 @@ fn retained_job(project: &Project, build_id: &str) -> Option<Value> {
 }
 
 /// The full input of `build_id` when this build compiled it with full build info.
-fn compiled_job(build: &ProjectCompileOutput, build_id: &str) -> Option<Value> {
+fn compiled_job<'a>(build: &'a ProjectCompileOutput, build_id: &str) -> Option<&'a Value> {
     build
         .output()
         .build_infos
         .iter()
         .find(|info| info.id == build_id)
-        .and_then(|info| info.build_info.get("input").cloned())
+        .and_then(|info| info.build_info.get("input"))
 }
 
 /// Reads `path` when its content matches the hash the compiler recorded: as Foundry passes
@@ -2896,14 +2896,14 @@ engine = "none"
         let (id, artifact) = args.select(&build).unwrap();
         let output = args.output(&build, &config, &id, artifact).unwrap();
         let job = compiled_job(&build, &id.build_id).unwrap();
-        assert!(args.release_input(&config, artifact, &output, &job).is_ok());
+        assert!(args.release_input(&config, artifact, &output, job).is_ok());
 
         let other_bytes = BuildAndFlatOutput {
             bytecode: "0x00".into(),
             ..args.output(&build, &config, &id, artifact).unwrap()
         };
         let error = args
-            .release_input(&config, artifact, &other_bytes, &job)
+            .release_input(&config, artifact, &other_bytes, job)
             .unwrap_err();
         assert!(error.to_string().contains("different bytecode"), "{error}");
 
@@ -2913,7 +2913,7 @@ engine = "none"
             "src/TestContract.sol",
             "pragma solidity 0.8.28; contract TestContract {}",
         );
-        let input = args.release_input(&config, artifact, &output, &job).unwrap();
+        let input = args.release_input(&config, artifact, &output, job).unwrap();
         assert!(input.contains("function test()"), "{input}");
         // Without the job's copy, a source whose file changed is refused.
         let mut without_sources = job.clone();
@@ -2964,7 +2964,7 @@ engine = "none"
             ..Default::default()
         };
         let job = compiled_job(&build, &id.build_id).unwrap();
-        output.compiler_input = Some(args.release_input(&config, artifact, &output, &job).unwrap());
+        output.compiler_input = Some(args.release_input(&config, artifact, &output, job).unwrap());
         let input: Value = serde_json::from_str(output.compiler_input.as_deref().unwrap()).unwrap();
         assert!(
             input["sources"]["src/Y.sol"]["content"]

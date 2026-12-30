@@ -82,6 +82,21 @@ pub const RELEASE_BODY_MAX_BYTES: usize = 4_400_000;
 /// bodies, such as a local devstack that does not run on Vercel Functions.
 const RELEASE_BODY_MAX_BYTES_ENV: &str = "PCL_RELEASE_BODY_MAX_BYTES";
 
+/// A release body whose serialized size is within the release body limit.
+/// [`ApplyArgs::build_payload`] is its only constructor, so preview and create
+/// send it without measuring it again.
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct CheckedReleaseBody(ProjectsCreateReleaseBody);
+
+impl std::ops::Deref for CheckedReleaseBody {
+    type Target = ProjectsCreateReleaseBody;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// How many of the largest assertion entries to name when the body is too big.
 const RELEASE_BODY_LARGEST_ENTRIES: usize = 5;
 
@@ -350,9 +365,8 @@ impl ApplyArgs {
     pub(crate) async fn call_preview(
         client: &GeneratedClient,
         project_id: &Uuid,
-        payload: &ProjectsCreateReleaseBody,
+        payload: &CheckedReleaseBody,
     ) -> Result<PreviewResponse, ApplyError> {
-        ensure_release_body_within_limit(payload)?;
         let project_id_string = project_id.to_string();
         let endpoint = generated_operation_path(
             "projects.previewRelease",
@@ -383,9 +397,8 @@ impl ApplyArgs {
     pub(crate) async fn call_create_release(
         client: &GeneratedClient,
         project_id: &Uuid,
-        payload: &ProjectsCreateReleaseBody,
+        payload: &CheckedReleaseBody,
     ) -> Result<ProjectsCreateReleaseResponse, ApplyError> {
-        ensure_release_body_within_limit(payload)?;
         let project_id_string = project_id.to_string();
         let endpoint = generated_operation_path(
             "projects.createRelease",
@@ -393,7 +406,7 @@ impl ApplyArgs {
         )
         .unwrap_or_else(|| "projects.createRelease".to_string());
         match client
-            .projects_create_release(project_id, None, payload)
+            .projects_create_release(project_id, None, &payload.0)
             .await
         {
             Ok(response) => Ok(response.into_inner()),
@@ -404,7 +417,9 @@ impl ApplyArgs {
     pub(crate) fn build_payload(
         credible: &CredibleToml,
         root: &Path,
-    ) -> Result<(ProjectsCreateReleaseBody, Vec<(String, Bytes)>), ApplyError> {
+    ) -> Result<(CheckedReleaseBody, Vec<(String, Bytes)>), ApplyError> {
+        // Read before building, so a bad override fails without a project build.
+        let limit = release_body_limit(std::env::var_os(RELEASE_BODY_MAX_BYTES_ENV).as_deref())?;
         let mut built_assertions = HashMap::new();
         let mut release_builds = ReleaseBuilds::default();
         let mut payload_contracts = HashMap::new();
@@ -461,8 +476,7 @@ impl ApplyArgs {
             contracts: payload_contracts,
             compiler_args: vec![],
         };
-        ensure_release_body_within_limit(&payload)?;
-        Ok((payload, verification_inputs))
+        Ok((check_release_body(payload, limit)?, verification_inputs))
     }
 
     #[cfg(feature = "credible")]
@@ -729,20 +743,40 @@ fn generated_error_body_string(body: &Value) -> String {
         .map_or_else(|| body.to_string(), ToString::to_string)
 }
 
-/// Fail when the serialized release body would exceed the release body limit.
-pub(crate) fn ensure_release_body_within_limit(
-    payload: &ProjectsCreateReleaseBody,
-) -> Result<(), ApplyError> {
-    let limit = release_body_limit(std::env::var_os(RELEASE_BODY_MAX_BYTES_ENV).as_deref())?;
-    let size = serde_json::to_vec(payload)?.len();
-    if size <= limit {
-        return Ok(());
+/// Fails when the serialized release body is larger than `limit` bytes.
+fn check_release_body(
+    payload: ProjectsCreateReleaseBody,
+    limit: usize,
+) -> Result<CheckedReleaseBody, ApplyError> {
+    let size = serialized_len(&payload)?;
+    if size > limit {
+        return Err(ApplyError::ReleaseBodyTooLarge {
+            size,
+            limit,
+            largest: largest_release_body_entries(&payload)?,
+        });
     }
-    Err(ApplyError::ReleaseBodyTooLarge {
-        size,
-        limit,
-        largest: largest_release_body_entries(payload)?,
-    })
+    Ok(CheckedReleaseBody(payload))
+}
+
+/// The compact JSON size the generated client sends, counted without a buffer.
+fn serialized_len(value: &impl serde::Serialize) -> Result<usize, serde_json::Error> {
+    struct ByteCounter(usize);
+
+    impl Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
 /// The `PCL_RELEASE_BODY_MAX_BYTES` byte count when set, else the hosted limit.
@@ -767,7 +801,7 @@ fn largest_release_body_entries(
                 contract: contract.clone(),
                 file: assertion.file.to_string(),
                 contract_name: assertion.contract_name.to_string(),
-                bytes: serde_json::to_vec(assertion)?.len(),
+                bytes: serialized_len(assertion)?,
             });
         }
     }
@@ -1180,7 +1214,7 @@ mod tests {
     #[test]
     fn release_body_at_the_hosted_limit_is_accepted() {
         let payload = payload_of_serialized_size(RELEASE_BODY_MAX_BYTES);
-        ensure_release_body_within_limit(&payload).expect("limit is inclusive");
+        check_release_body(payload, RELEASE_BODY_MAX_BYTES).expect("limit is inclusive");
     }
 
     #[test]
@@ -1208,7 +1242,7 @@ mod tests {
         let payload = payload_of_serialized_size(RELEASE_BODY_MAX_BYTES + 1);
         let size = RELEASE_BODY_MAX_BYTES + 1;
 
-        let err = ensure_release_body_within_limit(&payload).expect_err("over limit");
+        let err = check_release_body(payload, RELEASE_BODY_MAX_BYTES).expect_err("over limit");
         match err {
             ApplyError::ReleaseBodyTooLarge {
                 size: reported,

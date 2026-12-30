@@ -472,6 +472,13 @@ fn apply_error_envelope(err: &ApplyError) -> Value {
                 &["pcl build", "pcl apply --dry-run"],
             )
         }
+        ApplyError::InvalidReleaseBodyLimit(_) => {
+            (
+                "config.invalid_release_body_limit",
+                err.to_string(),
+                &["Unset PCL_RELEASE_BODY_MAX_BYTES, or set it to a positive number of bytes"],
+            )
+        }
         ApplyError::NoProjectsFound => {
             (
                 "projects.none_for_account",
@@ -1846,6 +1853,23 @@ mod tests {
         );
         assert!(
             actions.iter().any(|action| action == "pcl verify --json"),
+            "{envelope}"
+        );
+    }
+
+    #[test]
+    fn apply_invalid_release_body_limit_has_its_own_code() {
+        let envelope =
+            apply_error_envelope(&ApplyError::InvalidReleaseBodyLimit("abc".to_string()));
+
+        assert_eq!(
+            envelope["error"]["code"],
+            "config.invalid_release_body_limit"
+        );
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("PCL_RELEASE_BODY_MAX_BYTES")),
             "{envelope}"
         );
     }
