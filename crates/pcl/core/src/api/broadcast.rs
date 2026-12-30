@@ -282,6 +282,50 @@ fn parse_response<T: serde::de::DeserializeOwned>(
     })
 }
 
+/// Parses deploy-calldata and refuses an operation list pcl cannot show.
+///
+/// Envelope shape errors stay `api.unexpected_response`. An unknown operation
+/// type or a missing field is a signing refusal, so the caller still gets the
+/// manual route.
+fn parse_release_deploy_calldata(
+    project: &str,
+    release_id: &str,
+    body: &Value,
+) -> Result<ReleaseDeployCalldataResponse, ApiCommandError> {
+    let operations = match body.get("operations") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            return Err(ApiCommandError::UnexpectedResponse {
+                endpoint: "deploy-calldata",
+                reason: "operations is not an array".to_string(),
+            });
+        }
+    };
+    let mut envelope = body.clone();
+    if let Some(object) = envelope.as_object_mut() {
+        object.insert("operations".to_string(), Value::Array(Vec::new()));
+    }
+    let mut parsed: ReleaseDeployCalldataResponse = parse_response("deploy-calldata", &envelope)?;
+    parsed.operations = decode_deploy_operations(project, release_id, &operations)?;
+    Ok(parsed)
+}
+
+fn decode_deploy_operations(
+    project: &str,
+    release_id: &str,
+    operations: &[Value],
+) -> Result<Vec<DeployOperation>, ApiCommandError> {
+    operations
+        .iter()
+        .map(|operation| {
+            serde_json::from_value(operation.clone()).map_err(|_| {
+                unshowable_operations(project, release_id, "an operation cannot be decoded")
+            })
+        })
+        .collect()
+}
+
 /// Rejects internally inconsistent deploy-calldata responses before either
 /// confirming a noop or spending gas on an empty batch.
 ///
@@ -397,6 +441,7 @@ fn review_deploy_operations(
     }
 
     let reviewed = index_reviewed_release(diff);
+    let mut decoded = Vec::with_capacity(calldata.operations.len());
     for (operation, data) in calldata.operations.iter().zip(&calldata.calldata) {
         let call = decode_deploy_call(project, release_id, data)?;
         if deploy_operation(&call) != *operation {
@@ -409,9 +454,13 @@ fn review_deploy_operations(
         if let Some(reason) = unexpected_signed_payload(&call) {
             return Err(unshowable_operations(project, release_id, reason));
         }
-        let identity = bind_reviewed_operation(project, release_id, &reviewed, &call)?;
+        decoded.push(call);
+    }
+    let batch_adds = batch_add_adopters(&decoded);
+    for call in &decoded {
+        let identity = bind_reviewed_operation(project, release_id, &reviewed, &batch_adds, call)?;
         if let Some(lines) = lines.as_mut() {
-            let mut line = deploy_operation_line(&call);
+            let mut line = deploy_operation_line(call);
             if let Some(identity) = identity {
                 append_reviewed_identity(&mut line, &identity);
             }
@@ -419,6 +468,20 @@ fn review_deploy_operations(
         }
     }
     Ok(())
+}
+
+fn batch_add_adopters(calls: &[DeployCalls::DeployCallsCalls]) -> HashSet<String> {
+    use DeployCalls::DeployCallsCalls as Call;
+    calls
+        .iter()
+        .filter_map(|call| {
+            match call {
+                Call::addAssertion_0(call) => Some(address_key(call.contractAddress)),
+                Call::addAssertion_1(call) => Some(address_key(call.contractAddress)),
+                Call::registerAssertionAdopter(_) | Call::removeAssertion(_) => None,
+            }
+        })
+        .collect()
 }
 
 /// The diff from `projects.getReleaseDiff`. Standalone broadcast has no
@@ -470,20 +533,19 @@ struct ReviewedAssertion<'a> {
 struct ReviewedRelease<'a> {
     adds: HashMap<(String, String), Vec<ReviewedAssertion<'a>>>,
     removes: HashMap<(String, String), Vec<ReviewedAssertion<'a>>>,
-    /// Adopter addresses the reviewed diff names, lowercase.
-    adopters: HashSet<String>,
+    /// Adopter addresses that have a reviewed addition, lowercase.
+    /// Registration is only for an adopter that needs an add.
+    add_adopters: HashSet<String>,
 }
 
 fn index_reviewed_release(diff: &ReleaseDiff) -> ReviewedRelease<'_> {
     let mut reviewed = ReviewedRelease {
         adds: HashMap::new(),
         removes: HashMap::new(),
-        adopters: HashSet::new(),
+        add_adopters: HashSet::new(),
     };
     for entry in diff.contracts.values() {
         let (old, new) = reviewed_adopters(entry);
-        reviewed.adopters.insert(old.clone());
-        reviewed.adopters.insert(new.clone());
         for assertion in &entry.assertions {
             let identity = ReviewedAssertion {
                 file: assertion.file.as_deref().unwrap_or("(unknown)"),
@@ -499,6 +561,7 @@ fn index_reviewed_release(diff: &ReleaseDiff) -> ReviewedRelease<'_> {
                 // still be missing one, and deploy-calldata then adds it back.
                 AssertionChangeType::Added | AssertionChangeType::Unchanged => {
                     if let Some(id) = identity.assertion_id {
+                        reviewed.add_adopters.insert(new.clone());
                         reviewed
                             .adds
                             .entry(identity_key(&new, id))
@@ -517,6 +580,7 @@ fn index_reviewed_release(diff: &ReleaseDiff) -> ReviewedRelease<'_> {
                 }
                 AssertionChangeType::Modified => {
                     if let Some(id) = identity.assertion_id {
+                        reviewed.add_adopters.insert(new.clone());
                         reviewed
                             .adds
                             .entry(identity_key(&new, id))
@@ -591,21 +655,20 @@ fn bind_reviewed_operation<'a>(
     project: &str,
     release_id: &str,
     reviewed: &ReviewedRelease<'a>,
+    batch_adds: &HashSet<String>,
     call: &DeployCalls::DeployCallsCalls,
 ) -> Result<Option<ReviewedAssertion<'a>>, ApiCommandError> {
     use DeployCalls::DeployCallsCalls as Call;
     match call {
         Call::registerAssertionAdopter(call) => {
-            if reviewed
-                .adopters
-                .contains(&address_key(call.contractAddress))
-            {
+            let adopter = address_key(call.contractAddress);
+            if reviewed.add_adopters.contains(&adopter) && batch_adds.contains(&adopter) {
                 Ok(None)
             } else {
                 Err(unshowable_operations(
                     project,
                     release_id,
-                    "a registration is not in the reviewed release",
+                    "a registration has no reviewed addition for that adopter",
                 ))
             }
         }
@@ -1129,8 +1192,7 @@ impl ApiArgs {
         let calldata_result = self
             .call_workflow_result(config, cli_args, &request, request_log_path)
             .await?;
-        let calldata: ReleaseDeployCalldataResponse =
-            parse_response("deploy-calldata", &calldata_result.body)?;
+        let calldata = parse_release_deploy_calldata(project, release_id, &calldata_result.body)?;
         validate_release_deploy_calldata(&calldata)?;
 
         let next_actions = release_next_actions(project, release_id);
@@ -2772,8 +2834,9 @@ mod tests {
         operations: &Value,
         calldata: &[&str],
     ) -> Result<ReleaseDeployCalldataResponse, ApiCommandError> {
-        parse_response(
-            "deploy-calldata",
+        parse_release_deploy_calldata(
+            DEPLOY_PROJECT,
+            "rel-1",
             &json!({
                 "chainId": 1,
                 "stateOracleAddress": "0x0101010101010101010101010101010101010101",
@@ -2783,6 +2846,17 @@ mod tests {
                 "message": null,
             }),
         )
+    }
+
+    fn register_hex(adopter: Address) -> String {
+        let call = DeployCalls::DeployCallsCalls::registerAssertionAdopter(
+            DeployCalls::registerAssertionAdopterCall {
+                contractAddress: adopter,
+                adminVerifier: address!("0303030303030303030303030303030303030303"),
+                data: Bytes::new(),
+            },
+        );
+        format!("0x{}", alloy_primitives::hex::encode(call.abi_encode()))
     }
 
     fn register_op(adopter: &str, verifier: &str) -> Value {
@@ -3048,7 +3122,9 @@ mod tests {
         let diff = fixture_reviewed_diff();
         for (name, operations, calldata) in cases {
             match parsed_deploy(&operations, &calldata) {
-                Err(err) => assert_deploy_calldata_rejected(&Err(err), name),
+                Err(err) => {
+                    assert_deploy_refused(&err, "an operation cannot be decoded");
+                }
                 Ok(response) => {
                     let expected = match name {
                         "kind" | "adopter" | "assertion id" | "verifier" | "add as remove" => {
@@ -3073,6 +3149,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn release_deploy_refuses_registration_without_a_reviewed_add() {
+        let removed_only = reviewed_diff(json!([{
+            "file": "Old.sol",
+            "args": [],
+            "changeType": "removed",
+            "assertionId": null,
+            "previousAssertionId": REMOVED_ID,
+            "compilerVersionChange": null
+        }]));
+        let register = register_hex(address!("abCDeF0123456789AbcdEf0123456789aBCDEF01"));
+        assert_unshowable(
+            &deploy_confirmation(
+                &json!([
+                    register_op(ADOPTER, VERIFIER),
+                    assertion_op("removeAssertion", ADOPTER, REMOVED_ID),
+                ]),
+                &[&register, REMOVE],
+                &removed_only,
+            ),
+            "no reviewed addition",
+        );
+
+        // The fixture adds at ADOPTER, but this batch never adds there.
+        assert_unshowable(
+            &deploy_confirmation(
+                &json!([register_op(ADOPTER, VERIFIER)]),
+                &[REGISTER],
+                &fixture_reviewed_diff(),
+            ),
+            "no reviewed addition",
+        );
+
+        let old = "0x0505050505050505050505050505050505050505";
+        let moved: crate::diff::ReleaseDiff = serde_json::from_value(json!({
+            "contracts": {
+                "guard": {
+                    "address": ADOPTER,
+                    "name": "Guard",
+                    "changeType": "modified",
+                    "metadataChanges": {
+                        "address": { "from": old, "to": ADOPTER }
+                    },
+                    "assertions": [{
+                        "file": "New.sol",
+                        "args": ["100"],
+                        "changeType": "added",
+                        "assertionId": ADDED_ID,
+                        "previousAssertionId": null,
+                        "compilerVersionChange": null
+                    }]
+                }
+            },
+            "summary": {
+                "contracts": { "added": 0, "removed": 0, "modified": 1, "unchanged": 0 },
+                "assertions": { "added": 1, "removed": 0, "modified": 0, "unchanged": 0 }
+            }
+        }))
+        .unwrap();
+        let old_register = register_hex(address!("0505050505050505050505050505050505050505"));
+        assert_unshowable(
+            &deploy_confirmation(
+                &json!([
+                    register_op(old, VERIFIER),
+                    assertion_op("addAssertion", ADOPTER, ADDED_ID),
+                ]),
+                &[&old_register, ADD_0_2_0],
+                &moved,
+            ),
+            "no reviewed addition",
+        );
+        deploy_confirmation(
+            &json!([
+                register_op(ADOPTER, VERIFIER),
+                assertion_op("addAssertion", ADOPTER, ADDED_ID),
+            ]),
+            &[REGISTER, ADD_0_2_0],
+            &moved,
+        )
+        .expect("registration of the new adopter");
     }
 
     #[test]
@@ -3145,19 +3303,6 @@ mod tests {
             }
             other => panic!("{name}: {other:?}"),
         }
-    }
-
-    fn assert_deploy_calldata_rejected(result: &Result<(), ApiCommandError>, name: &str) {
-        assert!(
-            matches!(
-                result,
-                Err(ApiCommandError::UnexpectedResponse {
-                    endpoint: "deploy-calldata",
-                    ..
-                })
-            ),
-            "{name}: {result:?}"
-        );
     }
 
     #[test]

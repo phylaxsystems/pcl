@@ -884,6 +884,65 @@ fn release_deploy_broadcast_refuses_an_unshowable_batch_before_any_send() {
             &rpc_url,
         ],
     );
+    assert_deploy_broadcast_refused(&output, project);
+    calldata.assert();
+    deploy.assert();
+    release.assert();
+    rpc_calls.assert();
+}
+
+#[test]
+fn release_deploy_broadcast_refuses_an_undecodable_operation_before_any_send() {
+    let project = "11111111-1111-4111-8111-111111111111";
+    for operations in [
+        serde_json::json!([{
+            "type": "setManager",
+            "adopterAddress": DEPLOY_ADOPTER,
+        }]),
+        serde_json::json!([{
+            "type": "removeAssertion",
+            "adopterAddress": DEPLOY_ADOPTER,
+        }]),
+    ] {
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut server = mockito::Server::new();
+        let mut rpc = mockito::Server::new();
+        let rpc_calls = rpc.mock("POST", Matcher::Any).expect(0).create();
+        write_valid_auth_config_for_platform(config_dir.path(), &server.url());
+        let (calldata, deploy) = mock_deploy_calldata(&mut server, project, &operations);
+        let release = server
+            .mock(
+                "GET",
+                format!("/api/v1/projects/{project}/releases/release-1/diff").as_str(),
+            )
+            .expect(0)
+            .create();
+
+        let output = run_pcl(
+            config_dir.path(),
+            &[
+                "releases",
+                "calldata",
+                "deploy",
+                project,
+                "release-1",
+                "--broadcast",
+                "--private-key",
+                ANVIL_KEY,
+                "--yes",
+                "--rpc-url",
+                &rpc.url(),
+            ],
+        );
+        assert_deploy_broadcast_refused(&output, project);
+        calldata.assert();
+        deploy.assert();
+        release.assert();
+        rpc_calls.assert();
+    }
+}
+
+fn assert_deploy_broadcast_refused(output: &std::process::Output, project: &str) {
     assert!(!output.status.success());
     let envelope: serde_json::Value = serde_json::from_slice(&output.stderr).expect("json error");
     assert_eq!(
@@ -917,10 +976,6 @@ fn release_deploy_broadcast_refuses_an_unshowable_batch_before_any_send() {
         ))),
         "{envelope}"
     );
-    calldata.assert();
-    deploy.assert();
-    release.assert();
-    rpc_calls.assert();
 }
 
 #[test]
