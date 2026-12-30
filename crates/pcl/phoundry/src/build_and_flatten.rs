@@ -48,6 +48,7 @@ use std::{
     },
     str::FromStr,
 };
+use tempfile::TempDir;
 
 use crate::{
     DEFAULT_ASSERTION_CONTRACTS_DIR,
@@ -295,27 +296,31 @@ impl BuildAndFlattenArgs {
 
     /// Flattens `path` only when every compiled source still matches the artifact.
     ///
-    /// The flattener reads the target and its imports from disk. The check runs
-    /// before that read and again after it, so a file that changed once
-    /// compilation finished is not uploaded with the bytecode just verified.
-    /// Resolution uses the config captured at compilation, with the artifact's
-    /// remappings, so a later `foundry.toml` cannot select a different import.
+    /// The verified bytes are written to a private snapshot, and the flattener
+    /// reads that snapshot. A checkout file that changes and is restored while
+    /// flattening therefore cannot change the uploaded source. The live checkout
+    /// is checked again after flattening, so a lasting edit still fails. Resolution
+    /// uses the config captured at compilation, with the artifact's remappings, so
+    /// a later `foundry.toml` cannot select a different import.
     fn flatten_verified(
         root: &Path,
         sources: &MetadataSources,
-        path: &PathBuf,
+        path: &Path,
         settings: &Value,
         config: &Config,
         standard_json: &BTreeSet<String>,
     ) -> Result<String, Box<PhoundryError>> {
-        verify_compiled_sources(
+        let verified = verify_compiled_sources(
             root,
             sources,
             &config.include_paths,
             &config.libs,
             standard_json,
         )?;
-        let flattened = Self::flatten(path, settings, sources, root, config)?;
+        let snapshot = VerifiedSnapshot::materialize(root, config, settings, &verified)?;
+        let live_target = resolve_source(root, path);
+        let snapshot_path = snapshot.path_for(root, &live_target)?;
+        let flattened = Self::flatten(&snapshot_path, settings, sources, &snapshot, root)?;
         verify_compiled_sources(
             root,
             sources,
@@ -328,16 +333,17 @@ impl BuildAndFlattenArgs {
 
     /// Flattens the contract with the compiler config captured for this artifact.
     fn flatten(
-        path: &PathBuf,
+        path: &Path,
         settings: &Value,
         sources: &MetadataSources,
-        root: &Path,
-        config: &Config,
+        snapshot: &VerifiedSnapshot,
+        live_root: &Path,
     ) -> Result<String, Box<PhoundryError>> {
-        let mut config = config.clone();
+        let root = &snapshot.root;
+        let mut config = snapshot.config.clone();
         let mut remappings =
             closure_remappings(root, sources, &config.include_paths, &config.libs)?;
-        remappings.extend(compiler_remappings(settings, &config.root)?);
+        remappings.extend(snapshot.compiler_remappings(settings, live_root)?);
         config.remappings = remappings;
         config.auto_detect_remappings = false;
         let project = config
@@ -371,6 +377,212 @@ impl BuildAndFlattenArgs {
 
         Ok(flattened_source)
     }
+}
+
+/// Private copy of the source bytes that matched the artifact hashes.
+struct VerifiedSnapshot {
+    _dir: TempDir,
+    root: PathBuf,
+    config: Config,
+    outside: Vec<(PathBuf, PathBuf)>,
+}
+
+impl VerifiedSnapshot {
+    fn materialize(
+        live_root: &Path,
+        config: &Config,
+        settings: &Value,
+        verified: &BTreeMap<PathBuf, String>,
+    ) -> Result<Self, Box<PhoundryError>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        let outside = outside_snapshot_bases(live_root, &root, config, settings)?;
+        for (_, snap_base) in &outside {
+            std::fs::create_dir_all(snap_base)?;
+        }
+        for (file, contents) in verified {
+            let dest = snapshot_destination(live_root, &root, &outside, file)?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dest, contents)?;
+        }
+
+        let mut snap_config = config.clone();
+        snap_config.root.clone_from(&root);
+        snap_config.src = rewrite_live_path(live_root, &root, &outside, &config.src);
+        snap_config.test = rewrite_live_path(live_root, &root, &outside, &config.test);
+        snap_config.script = rewrite_live_path(live_root, &root, &outside, &config.script);
+        snap_config.out = rewrite_live_path(live_root, &root, &outside, &config.out);
+        snap_config.cache_path = root.join("cache");
+        snap_config.libs = rewrite_live_paths(live_root, &root, &outside, &config.libs);
+        snap_config.include_paths =
+            rewrite_live_paths(live_root, &root, &outside, &config.include_paths);
+        snap_config.allow_paths =
+            rewrite_live_paths(live_root, &root, &outside, &config.allow_paths);
+        snap_config.remappings = config
+            .remappings
+            .iter()
+            .map(|remapping| rewrite_remapping(remapping, live_root, &root, &outside))
+            .collect::<Result<Vec<_>, _>>()?;
+        snap_config.auto_detect_remappings = false;
+
+        Ok(Self {
+            _dir: dir,
+            root,
+            config: snap_config,
+            outside,
+        })
+    }
+
+    fn path_for(&self, live_root: &Path, live_file: &Path) -> Result<PathBuf, Box<PhoundryError>> {
+        snapshot_destination(live_root, &self.root, &self.outside, live_file)
+    }
+
+    fn compiler_remappings(
+        &self,
+        settings: &Value,
+        live_root: &Path,
+    ) -> Result<Vec<RelativeRemapping>, Box<PhoundryError>> {
+        compiler_remappings(settings, live_root)?
+            .into_iter()
+            .map(|remapping| rewrite_remapping(&remapping, live_root, &self.root, &self.outside))
+            .collect()
+    }
+}
+
+fn rewrite_live_paths(
+    live_root: &Path,
+    snap_root: &Path,
+    outside: &[(PathBuf, PathBuf)],
+    paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(|path| rewrite_live_path(live_root, snap_root, outside, path))
+        .collect()
+}
+
+fn rewrite_remapping(
+    remapping: &RelativeRemapping,
+    live_root: &Path,
+    snap_root: &Path,
+    outside: &[(PathBuf, PathBuf)],
+) -> Result<RelativeRemapping, Box<PhoundryError>> {
+    let absolute: Remapping = remapping.clone().into();
+    let rewritten = rewrite_live_path(live_root, snap_root, outside, Path::new(&absolute.path));
+    if !rewritten.starts_with(snap_root) {
+        return Err(source_hash_mismatch(live_root, Path::new(&absolute.path)));
+    }
+    Ok(RelativeRemapping::new(
+        Remapping {
+            context: absolute.context,
+            name: absolute.name,
+            path: rewritten.to_string_lossy().into_owned(),
+        },
+        snap_root,
+    ))
+}
+
+fn outside_snapshot_bases(
+    live_root: &Path,
+    snap_root: &Path,
+    config: &Config,
+    settings: &Value,
+) -> Result<Vec<(PathBuf, PathBuf)>, Box<PhoundryError>> {
+    let mut bases = Vec::new();
+    let mut push_base = |path: &Path| {
+        let absolute = absolute_live_path(live_root, path);
+        if absolute.strip_prefix(live_root).is_err() && !bases.iter().any(|base| base == &absolute)
+        {
+            bases.push(absolute);
+        }
+    };
+    for path in config
+        .include_paths
+        .iter()
+        .chain(config.libs.iter())
+        .chain(config.allow_paths.iter())
+    {
+        push_base(path);
+    }
+    for remapping in &config.remappings {
+        let absolute: Remapping = remapping.clone().into();
+        push_base(Path::new(&absolute.path));
+    }
+    if let Some(values) = settings.get("remappings").and_then(Value::as_array) {
+        for value in values {
+            let raw = value.as_str().ok_or_else(|| {
+                Box::new(PhoundryError::InvalidForgeOutput(
+                    "artifact metadata remapping is not a string",
+                ))
+            })?;
+            let parsed = Remapping::from_str(raw).map_err(|_| {
+                Box::new(PhoundryError::InvalidForgeOutput(
+                    "artifact metadata remapping is invalid",
+                ))
+            })?;
+            push_base(Path::new(&parsed.path));
+        }
+    }
+    Ok(bases
+        .into_iter()
+        .enumerate()
+        .map(|(index, live)| (live, snap_root.join("__outside").join(index.to_string())))
+        .collect())
+}
+
+fn snapshot_destination(
+    live_root: &Path,
+    snap_root: &Path,
+    outside: &[(PathBuf, PathBuf)],
+    live_file: &Path,
+) -> Result<PathBuf, Box<PhoundryError>> {
+    let rewritten = rewrite_live_path(live_root, snap_root, outside, live_file);
+    if rewritten.starts_with(snap_root) {
+        Ok(rewritten)
+    } else {
+        Err(source_hash_mismatch(live_root, live_file))
+    }
+}
+
+fn rewrite_live_path(
+    live_root: &Path,
+    snap_root: &Path,
+    outside: &[(PathBuf, PathBuf)],
+    path: &Path,
+) -> PathBuf {
+    let absolute = absolute_live_path(live_root, path);
+    if let Ok(relative) = absolute.strip_prefix(live_root) {
+        return snap_root.join(relative);
+    }
+    let mut best: Option<&(PathBuf, PathBuf)> = None;
+    for candidate in outside {
+        if absolute.strip_prefix(&candidate.0).is_ok()
+            && best
+                .is_none_or(|current| candidate.0.as_os_str().len() > current.0.as_os_str().len())
+        {
+            best = Some(candidate);
+        }
+    }
+    if let Some((live_base, snap_base)) = best
+        && let Ok(relative) = absolute.strip_prefix(live_base)
+    {
+        return snap_base.join(relative);
+    }
+    absolute
+}
+
+fn absolute_live_path(root: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    joined.canonicalize().unwrap_or(joined)
 }
 
 /// Pins source-unit names that are not files under the project root to the
@@ -681,19 +893,25 @@ fn verify_compiled_sources(
     include_paths: &[PathBuf],
     libs: &[PathBuf],
     standard_json: &BTreeSet<String>,
-) -> Result<(), Box<PhoundryError>> {
+) -> Result<BTreeMap<PathBuf, String>, Box<PhoundryError>> {
     if sources.inner.is_empty() {
         return Err(Box::new(PhoundryError::InvalidForgeOutput(
             "artifact metadata has no source hashes",
         )));
     }
+    let mut verified = BTreeMap::new();
     for (path, source) in &sources.inner {
         let unit = path.replace('\\', "/");
         let key = Path::new(path);
         let file = locate_compiled_source(root, key, include_paths, libs);
         let on_disk =
             std::fs::read_to_string(&file).map_err(|_| source_hash_mismatch(root, &file))?;
-        let consumed = consumed_source(on_disk, standard_json.contains(&unit));
+        if let Some(previous) = verified.get(&file)
+            && previous != &on_disk
+        {
+            return Err(source_hash_mismatch(root, &file));
+        }
+        let consumed = consumed_source(on_disk.clone(), standard_json.contains(&unit));
         if let Some(snapshot) = source.content.as_deref()
             && consumed != snapshot
         {
@@ -702,8 +920,9 @@ fn verify_compiled_sources(
         if !source_hashes_match(&source_keccak(&consumed), &source.keccak256) {
             return Err(source_hash_mismatch(root, &file));
         }
+        verified.insert(file, on_disk);
     }
-    Ok(())
+    Ok(verified)
 }
 
 fn source_hash_mismatch(root: &Path, path: &Path) -> Box<PhoundryError> {
@@ -719,18 +938,18 @@ fn source_hash_mismatch(root: &Path, path: &Path) -> Box<PhoundryError> {
 /// nested import under the project root, is hashed unchanged.
 fn consumed_source(on_disk: String, in_standard_json: bool) -> String {
     if in_standard_json {
-        normalized_source(&on_disk)
+        normalized_source(on_disk)
     } else {
         on_disk
     }
 }
 
 /// Foundry's rewrite of a standard-JSON source before solc hashes it.
-fn normalized_source(content: &str) -> String {
+fn normalized_source(content: String) -> String {
     if content.contains('\r') {
         content.replace("\r\n", "\n")
     } else {
-        content.to_string()
+        content
     }
 }
 
@@ -1169,6 +1388,85 @@ mod tests {
         assert!(
             matches!(&*err, PhoundryError::SourceHashMismatch { .. }),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn flatten_reads_the_verified_snapshot_after_the_checkout_changes() {
+        let project = tempfile::tempdir().expect("temp project");
+        let root = project.path();
+        let lib = root.join("lib/original/Lib.sol");
+        for path in ["src", "lib/original"] {
+            std::fs::create_dir_all(root.join(path)).expect("project dir");
+        }
+        std::fs::write(
+            root.join("foundry.toml"),
+            "[profile.default]\nsrc = \"src\"\nout = \"out\"\nlibs = []\nsolc = \"0.8.28\"\nevm_version = \"cancun\"\noptimizer = false\nauto_detect_remappings = false\ninclude_paths = [\"lib/original\"]\nremappings = []\n",
+        )
+        .expect("foundry.toml");
+        std::fs::write(
+            root.join("src/Guard.sol"),
+            "pragma solidity 0.8.28; import \"Lib.sol\"; contract Guard { function policy() external pure returns (uint256) { return Lib.value(); } }\n",
+        )
+        .expect("guard");
+        let original = "pragma solidity 0.8.28; library Lib { function value() internal pure returns (uint256) { return 999; } }\n";
+        std::fs::write(&lib, original).expect("original lib");
+
+        let args = BuildAndFlattenArgs {
+            root: Some(root.to_path_buf()),
+            assertion_contract: "src/Guard.sol:Guard".to_string(),
+            contracts: PathBuf::from("src"),
+        };
+        let (build, config) = args.build().expect("compile");
+        let project_root = args.project_root().expect("root");
+        let info = ContractInfo::new(&args.assertion_contract);
+        let contract_path =
+            select_contract_path(&build, &info.name, info.path.as_deref(), &project_root)
+                .expect("artifact path");
+        let artifact = build
+            .find(contract_path.as_path(), &info.name)
+            .expect("artifact");
+        let metadata = artifact.metadata.clone().expect("metadata");
+        let settings = serde_json::to_value(&metadata.settings).expect("settings");
+        let rel_source_path = metadata
+            .settings
+            .compilation_target
+            .iter()
+            .find_map(|(path, name)| (name == &info.name).then_some(path.clone()))
+            .expect("compilation target");
+        let source_path = project_root.join(&rel_source_path);
+        let standard_json =
+            standard_json_sources(&project_root, &build, artifact).expect("compiler input");
+
+        let verified = verify_compiled_sources(
+            &project_root,
+            &metadata.sources,
+            &config.include_paths,
+            &config.libs,
+            &standard_json,
+        )
+        .expect("compiled sources match");
+        let snapshot = VerifiedSnapshot::materialize(&project_root, &config, &settings, &verified)
+            .expect("snapshot");
+        std::fs::write(&lib, original.replace("999", "1")).expect("swap checkout import");
+
+        let live_target = resolve_source(&project_root, &source_path);
+        let snapshot_path = snapshot
+            .path_for(&project_root, &live_target)
+            .expect("snapshot target");
+        let flattened = BuildAndFlattenArgs::flatten(
+            &snapshot_path,
+            &settings,
+            &metadata.sources,
+            &snapshot,
+            &project_root,
+        )
+        .expect("flatten the verified snapshot");
+        assert!(flattened.contains("return 999"), "{flattened}");
+        assert!(!flattened.contains("return 1;"), "{flattened}");
+        assert_eq!(
+            std::fs::read_to_string(&lib).expect("checkout import"),
+            original.replace("999", "1")
         );
     }
 

@@ -7,6 +7,7 @@ All notable user-facing changes should be recorded here.
 ### Fixed
 
 - `pcl apply` and `pcl deploy` now release, and `pcl verify` now checks, the artifact compiled from the configured file rather than one matched by contract name alone.
+- Flattening now reads the source bytes that matched the artifact hashes, so a file that changes and is restored while flattening cannot change the uploaded source.
 
 - `pcl test` accepts assertion execution up to 3,000,000 gas instead of 300,000 by updating its pinned Phoundry revision. The active network budget remains operator-configured; this local test cap does not establish production protection.
 
