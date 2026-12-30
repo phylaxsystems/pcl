@@ -4236,7 +4236,7 @@ dependencies = [
 
 [[package]]
 name = "dapp-api-client"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "assert_matches",
@@ -9265,7 +9265,7 @@ dependencies = [
 
 [[package]]
 name = "pcl"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "clap",
@@ -9282,7 +9282,7 @@ dependencies = [
 
 [[package]]
 name = "pcl-common"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -9290,7 +9290,7 @@ dependencies = [
 
 [[package]]
 name = "pcl-core"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-json-abi",
@@ -9333,7 +9333,7 @@ dependencies = [
 
 [[package]]
 name = "pcl-phoundry"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
