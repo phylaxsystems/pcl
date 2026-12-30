@@ -2208,8 +2208,7 @@ mod tests {
             "message": null,
             "someFutureField": true,
         });
-        let parsed: ReleaseDeployCalldataResponse =
-            parse_response("deploy-calldata", &body).unwrap();
+        let parsed = parse_release_deploy_calldata(DEPLOY_PROJECT, "rel-1", &body).unwrap();
         assert_eq!(parsed.chain_id, 84532);
         assert_eq!(
             parsed.state_oracle_address,
@@ -2233,8 +2232,7 @@ mod tests {
             "isNoop": true,
             "message": "Everything already deployed",
         });
-        let parsed: ReleaseDeployCalldataResponse =
-            parse_response("deploy-calldata", &body).unwrap();
+        let parsed = parse_release_deploy_calldata(DEPLOY_PROJECT, "rel-1", &body).unwrap();
         assert!(parsed.is_noop);
         assert_eq!(
             parsed.message.as_deref(),
@@ -3457,9 +3455,8 @@ mod tests {
 
     #[test]
     fn malformed_response_yields_unexpected_response_error() {
-        let err =
-            parse_response::<ReleaseDeployCalldataResponse>("deploy-calldata", &json!({"nope": 1}))
-                .unwrap_err();
+        let err = parse_release_deploy_calldata(DEPLOY_PROJECT, "rel-1", &json!({"nope": 1}))
+            .unwrap_err();
         assert!(matches!(
             err,
             ApiCommandError::UnexpectedResponse {
@@ -3511,8 +3508,7 @@ mod tests {
             "isNoop": false,
             "requiredConfirmations": 6,
         });
-        let parsed: ReleaseDeployCalldataResponse =
-            parse_response("deploy-calldata", &deploy).unwrap();
+        let parsed = parse_release_deploy_calldata(DEPLOY_PROJECT, "rel-1", &deploy).unwrap();
         assert_eq!(parsed.required_confirmations, Some(6));
         ensure_deploy_operations_match(DEPLOY_PROJECT, "rel-1", &parsed, &fixture_reviewed_diff())
             .unwrap();
