@@ -769,16 +769,6 @@ pub mod types {
     ///                  "type": "string",
     ///                  "pattern": "^0x[a-fA-F0-9]+$"
     ///                },
-    ///                "compilerInput": {
-    ///                  "description": "JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.",
-    ///                  "type": "string",
-    ///                  "minLength": 1
-    ///                },
-    ///                "compilerSourcePath": {
-    ///                  "description": "Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.",
-    ///                  "type": "string",
-    ///                  "minLength": 1
-    ///                },
     ///                "compilerVersion": {
     ///                  "type": "string",
     ///                  "minLength": 1
@@ -986,16 +976,6 @@ pub mod types {
     ///            "type": "string",
     ///            "pattern": "^0x[a-fA-F0-9]+$"
     ///          },
-    ///          "compilerInput": {
-    ///            "description": "JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.",
-    ///            "type": "string",
-    ///            "minLength": 1
-    ///          },
-    ///          "compilerSourcePath": {
-    ///            "description": "Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.",
-    ///            "type": "string",
-    ///            "minLength": 1
-    ///          },
     ///          "compilerVersion": {
     ///            "type": "string",
     ///            "minLength": 1
@@ -1178,16 +1158,6 @@ pub mod types {
     ///      "type": "string",
     ///      "pattern": "^0x[a-fA-F0-9]+$"
     ///    },
-    ///    "compilerInput": {
-    ///      "description": "JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.",
-    ///      "type": "string",
-    ///      "minLength": 1
-    ///    },
-    ///    "compilerSourcePath": {
-    ///      "description": "Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.",
-    ///      "type": "string",
-    ///      "minLength": 1
-    ///    },
     ///    "compilerVersion": {
     ///      "type": "string",
     ///      "minLength": 1
@@ -1239,24 +1209,6 @@ pub mod types {
     pub struct ProjectsCreateReleaseBodyContractsValueAssertionsItem {
         pub args: ::std::vec::Vec<::std::string::String>,
         pub bytecode: ProjectsCreateReleaseBodyContractsValueAssertionsItemBytecode,
-        ///JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.
-        #[serde(
-            rename = "compilerInput",
-            default,
-            skip_serializing_if = "::std::option::Option::is_none"
-        )]
-        pub compiler_input: ::std::option::Option<
-            ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput,
-        >,
-        ///Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.
-        #[serde(
-            rename = "compilerSourcePath",
-            default,
-            skip_serializing_if = "::std::option::Option::is_none"
-        )]
-        pub compiler_source_path: ::std::option::Option<
-            ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-        >,
         #[serde(rename = "compilerVersion")]
         pub compiler_version: ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerVersion,
         #[serde(
@@ -1382,194 +1334,6 @@ pub mod types {
     }
     impl<'de> ::serde::Deserialize<'de>
     for ProjectsCreateReleaseBodyContractsValueAssertionsItemBytecode {
-        fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
-        where
-            D: ::serde::Deserializer<'de>,
-        {
-            ::std::string::String::deserialize(deserializer)?
-                .parse()
-                .map_err(|e: self::error::ConversionError| {
-                    <D::Error as ::serde::de::Error>::custom(e.to_string())
-                })
-        }
-    }
-    ///JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.
-    ///
-    /// <details><summary>JSON schema</summary>
-    ///
-    /// ```json
-    ///{
-    ///  "description": "JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.",
-    ///  "type": "string",
-    ///  "minLength": 1
-    ///}
-    /// ```
-    /// </details>
-    #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    #[serde(transparent)]
-    pub struct ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput(
-        ::std::string::String,
-    );
-    impl ::std::ops::Deref
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Target = ::std::string::String;
-        fn deref(&self) -> &::std::string::String {
-            &self.0
-        }
-    }
-    impl ::std::convert::From<
-        ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput,
-    > for ::std::string::String {
-        fn from(
-            value: ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput,
-        ) -> Self {
-            value.0
-        }
-    }
-    impl ::std::convert::From<
-        &ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput,
-    > for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput {
-        fn from(
-            value: &ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput,
-        ) -> Self {
-            value.clone()
-        }
-    }
-    impl ::std::str::FromStr
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Err = self::error::ConversionError;
-        fn from_str(
-            value: &str,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            if value.chars().count() < 1usize {
-                return Err("shorter than 1 characters".into());
-            }
-            Ok(Self(value.to_string()))
-        }
-    }
-    impl ::std::convert::TryFrom<&str>
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: &str,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<&::std::string::String>
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: &::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<::std::string::String>
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: ::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl<'de> ::serde::Deserialize<'de>
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerInput {
-        fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
-        where
-            D: ::serde::Deserializer<'de>,
-        {
-            ::std::string::String::deserialize(deserializer)?
-                .parse()
-                .map_err(|e: self::error::ConversionError| {
-                    <D::Error as ::serde::de::Error>::custom(e.to_string())
-                })
-        }
-    }
-    ///Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.
-    ///
-    /// <details><summary>JSON schema</summary>
-    ///
-    /// ```json
-    ///{
-    ///  "description": "Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.",
-    ///  "type": "string",
-    ///  "minLength": 1
-    ///}
-    /// ```
-    /// </details>
-    #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    #[serde(transparent)]
-    pub struct ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath(
-        ::std::string::String,
-    );
-    impl ::std::ops::Deref
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Target = ::std::string::String;
-        fn deref(&self) -> &::std::string::String {
-            &self.0
-        }
-    }
-    impl ::std::convert::From<
-        ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-    > for ::std::string::String {
-        fn from(
-            value: ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-        ) -> Self {
-            value.0
-        }
-    }
-    impl ::std::convert::From<
-        &ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-    > for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        fn from(
-            value: &ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-        ) -> Self {
-            value.clone()
-        }
-    }
-    impl ::std::str::FromStr
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Err = self::error::ConversionError;
-        fn from_str(
-            value: &str,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            if value.chars().count() < 1usize {
-                return Err("shorter than 1 characters".into());
-            }
-            Ok(Self(value.to_string()))
-        }
-    }
-    impl ::std::convert::TryFrom<&str>
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: &str,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<&::std::string::String>
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: &::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<::std::string::String>
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: ::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl<'de> ::serde::Deserialize<'de>
-    for ProjectsCreateReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
         fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
         where
             D: ::serde::Deserializer<'de>,
@@ -7427,16 +7191,6 @@ pub mod types {
     ///                  "type": "string",
     ///                  "pattern": "^0x[a-fA-F0-9]+$"
     ///                },
-    ///                "compilerInput": {
-    ///                  "description": "JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.",
-    ///                  "type": "string",
-    ///                  "minLength": 1
-    ///                },
-    ///                "compilerSourcePath": {
-    ///                  "description": "Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.",
-    ///                  "type": "string",
-    ///                  "minLength": 1
-    ///                },
     ///                "compilerVersion": {
     ///                  "type": "string",
     ///                  "minLength": 1
@@ -7645,16 +7399,6 @@ pub mod types {
     ///            "type": "string",
     ///            "pattern": "^0x[a-fA-F0-9]+$"
     ///          },
-    ///          "compilerInput": {
-    ///            "description": "JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.",
-    ///            "type": "string",
-    ///            "minLength": 1
-    ///          },
-    ///          "compilerSourcePath": {
-    ///            "description": "Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.",
-    ///            "type": "string",
-    ///            "minLength": 1
-    ///          },
     ///          "compilerVersion": {
     ///            "type": "string",
     ///            "minLength": 1
@@ -7837,16 +7581,6 @@ pub mod types {
     ///      "type": "string",
     ///      "pattern": "^0x[a-fA-F0-9]+$"
     ///    },
-    ///    "compilerInput": {
-    ///      "description": "JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.",
-    ///      "type": "string",
-    ///      "minLength": 1
-    ///    },
-    ///    "compilerSourcePath": {
-    ///      "description": "Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.",
-    ///      "type": "string",
-    ///      "minLength": 1
-    ///    },
     ///    "compilerVersion": {
     ///      "type": "string",
     ///      "minLength": 1
@@ -7898,24 +7632,6 @@ pub mod types {
     pub struct ProjectsPreviewReleaseBodyContractsValueAssertionsItem {
         pub args: ::std::vec::Vec<::std::string::String>,
         pub bytecode: ProjectsPreviewReleaseBodyContractsValueAssertionsItemBytecode,
-        ///JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.
-        #[serde(
-            rename = "compilerInput",
-            default,
-            skip_serializing_if = "::std::option::Option::is_none"
-        )]
-        pub compiler_input: ::std::option::Option<
-            ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput,
-        >,
-        ///Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.
-        #[serde(
-            rename = "compilerSourcePath",
-            default,
-            skip_serializing_if = "::std::option::Option::is_none"
-        )]
-        pub compiler_source_path: ::std::option::Option<
-            ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-        >,
         #[serde(rename = "compilerVersion")]
         pub compiler_version: ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerVersion,
         #[serde(
@@ -8041,194 +7757,6 @@ pub mod types {
     }
     impl<'de> ::serde::Deserialize<'de>
     for ProjectsPreviewReleaseBodyContractsValueAssertionsItemBytecode {
-        fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
-        where
-            D: ::serde::Deserializer<'de>,
-        {
-            ::std::string::String::deserialize(deserializer)?
-                .parse()
-                .map_err(|e: self::error::ConversionError| {
-                    <D::Error as ::serde::de::Error>::custom(e.to_string())
-                })
-        }
-    }
-    ///JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.
-    ///
-    /// <details><summary>JSON schema</summary>
-    ///
-    /// ```json
-    ///{
-    ///  "description": "JSON text of the original Solidity standard-JSON compiler input. Every source must be inline `content`; `urls` are rejected.",
-    ///  "type": "string",
-    ///  "minLength": 1
-    ///}
-    /// ```
-    /// </details>
-    #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    #[serde(transparent)]
-    pub struct ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput(
-        ::std::string::String,
-    );
-    impl ::std::ops::Deref
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Target = ::std::string::String;
-        fn deref(&self) -> &::std::string::String {
-            &self.0
-        }
-    }
-    impl ::std::convert::From<
-        ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput,
-    > for ::std::string::String {
-        fn from(
-            value: ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput,
-        ) -> Self {
-            value.0
-        }
-    }
-    impl ::std::convert::From<
-        &ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput,
-    > for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput {
-        fn from(
-            value: &ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput,
-        ) -> Self {
-            value.clone()
-        }
-    }
-    impl ::std::str::FromStr
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Err = self::error::ConversionError;
-        fn from_str(
-            value: &str,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            if value.chars().count() < 1usize {
-                return Err("shorter than 1 characters".into());
-            }
-            Ok(Self(value.to_string()))
-        }
-    }
-    impl ::std::convert::TryFrom<&str>
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: &str,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<&::std::string::String>
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: &::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<::std::string::String>
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: ::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl<'de> ::serde::Deserialize<'de>
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerInput {
-        fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
-        where
-            D: ::serde::Deserializer<'de>,
-        {
-            ::std::string::String::deserialize(deserializer)?
-                .parse()
-                .map_err(|e: self::error::ConversionError| {
-                    <D::Error as ::serde::de::Error>::custom(e.to_string())
-                })
-        }
-    }
-    ///Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.
-    ///
-    /// <details><summary>JSON schema</summary>
-    ///
-    /// ```json
-    ///{
-    ///  "description": "Exact `compilerInput.sources` key of the compiled contract, as in the metadata compilationTarget.",
-    ///  "type": "string",
-    ///  "minLength": 1
-    ///}
-    /// ```
-    /// </details>
-    #[derive(::serde::Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    #[serde(transparent)]
-    pub struct ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath(
-        ::std::string::String,
-    );
-    impl ::std::ops::Deref
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Target = ::std::string::String;
-        fn deref(&self) -> &::std::string::String {
-            &self.0
-        }
-    }
-    impl ::std::convert::From<
-        ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-    > for ::std::string::String {
-        fn from(
-            value: ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-        ) -> Self {
-            value.0
-        }
-    }
-    impl ::std::convert::From<
-        &ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-    > for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        fn from(
-            value: &ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath,
-        ) -> Self {
-            value.clone()
-        }
-    }
-    impl ::std::str::FromStr
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Err = self::error::ConversionError;
-        fn from_str(
-            value: &str,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            if value.chars().count() < 1usize {
-                return Err("shorter than 1 characters".into());
-            }
-            Ok(Self(value.to_string()))
-        }
-    }
-    impl ::std::convert::TryFrom<&str>
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: &str,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<&::std::string::String>
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: &::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<::std::string::String>
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: ::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl<'de> ::serde::Deserialize<'de>
-    for ProjectsPreviewReleaseBodyContractsValueAssertionsItemCompilerSourcePath {
         fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
         where
             D: ::serde::Deserializer<'de>,
@@ -15185,6 +14713,7 @@ pub mod types {
     ///          "items": {
     ///            "type": "object",
     ///            "required": [
+    ///              "id",
     ///              "network",
     ///              "referenceId",
     ///              "timestamp",
@@ -15282,6 +14811,7 @@ pub mod types {
     ///      "items": {
     ///        "type": "object",
     ///        "required": [
+    ///          "id",
     ///          "network",
     ///          "referenceId",
     ///          "timestamp",
@@ -15372,6 +14902,7 @@ pub mod types {
     ///{
     ///  "type": "object",
     ///  "required": [
+    ///    "id",
     ///    "network",
     ///    "referenceId",
     ///    "timestamp",
@@ -15411,8 +14942,7 @@ pub mod types {
     /// </details>
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct ViewsPublicInvalidationsGetPublicInvalidationsResponseDataItemsItem {
-        #[serde(default, skip_serializing_if = "::std::option::Option::is_none")]
-        pub id: ::std::option::Option<::std::string::String>,
+        pub id: ::std::string::String,
         pub network: ViewsPublicInvalidationsGetPublicInvalidationsResponseDataItemsItemNetwork,
         #[serde(rename = "referenceId")]
         pub reference_id: ::std::string::String,
@@ -15924,7 +15454,7 @@ No Authorization header is needed when using cookie authentication.
 - Required Authorization headers indicate CLI-only endpoints
 - The authentication middleware automatically detects and validates the appropriate method
 
-Version: 27.3.0*/
+Version: 25.4.0*/
 pub struct Client {
     pub(crate) baseurl: String,
     pub(crate) client: reqwest::Client,
@@ -15960,7 +15490,7 @@ impl Client {
 }
 impl ClientInfo<()> for Client {
     fn api_version() -> &'static str {
-        "27.3.0"
+        "25.4.0"
     }
     fn baseurl(&self) -> &str {
         self.baseurl.as_str()
@@ -16078,9 +15608,9 @@ Sends a `GET` request to `/cli/auth/code`
             _ => Err(Error::UnexpectedResponse(response)),
         }
     }
-    /**Check OTP status with a query secret
+    /**Check OTP status
 
-Deprecated. Released CLIs still poll with session_id and device_secret in the query string. New clients POST /status and send those fields in the JSON body. Responses use Cache-Control: private, no-store.
+Check the status of an OTP request and get tokens if verified
 
 Sends a `GET` request to `/cli/auth/status`
 
@@ -16794,9 +16324,9 @@ Sends a `GET` request to `/views/projects/{projectId}/invalidations`
             _ => Err(Error::UnexpectedResponse(response)),
         }
     }
-    /**List public invalidated transactions
+    /**Get public invalidations (view endpoint)
 
-Paginated production enforcer transactions. Each row is identified only by that transaction's public reference. Staging and simulation transactions are omitted.
+View endpoint returning paginated public invalidations with data-layer metadata
 
 Sends a `GET` request to `/views/public/invalidations`
 
